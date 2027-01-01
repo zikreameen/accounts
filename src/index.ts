@@ -105,7 +105,7 @@ async function getSessionCtx(req: Request, env: Env) {
   if (!user) return null;
 
   const consolesRes = await env.DB.prepare(
-    "SELECT console_id, label, status FROM console_accounts WHERE user_id = ? AND status = 'active' ORDER BY created_at ASC"
+    "SELECT console_id, label, status, picture FROM console_accounts WHERE user_id = ? AND status = 'active' ORDER BY created_at ASC"
   )
     .bind(user.id)
     .all<ConsoleAccountRow>();
@@ -441,6 +441,29 @@ export default {
       return json({ ok: true });
     }
 
+
+    // 9b2. Per-Console-ID Profile Picture (compressed data URL or https URL)
+    if (url.pathname === "/api/console/picture" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "Unauthorized" }, 401);
+      const b = (await req.json().catch(() => ({}))) as { console_id?: string; picture?: string };
+      const cid = (b.console_id || "").trim();
+      const pic = (b.picture || "").trim();
+      if (!cid || !ctx.consoles.some((c) => c.console_id === cid)) {
+        return json({ error: "Console ID not found for this account." }, 403);
+      }
+      if (pic !== "") {
+        const isHttps = /^https:\/\//.test(pic) && pic.length <= 1000;
+        const isSafeData = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/.test(pic) && pic.length <= 220000;
+        if (!isHttps && !isSafeData) {
+          return json({ error: "Invalid image. Upload a smaller image (under 150 KB) or use an https:// URL." }, 400);
+        }
+      }
+      await env.DB.prepare("UPDATE console_accounts SET picture = ? WHERE console_id = ? AND user_id = ?")
+        .bind(pic, cid, ctx.user.id).run();
+      return json({ ok: true, console_id: cid, picture: pic });
+    }
+
     // 9c. Change / Set Password
     if (url.pathname === "/api/auth/password" && req.method === "POST") {
       const ctx = await getSessionCtx(req, env);
@@ -530,7 +553,7 @@ export default {
           sub: ctx.user.id,
           email: ctx.user.email,
           name: ctx.user.name,
-          picture: ctx.user.picture,
+          picture: (ctx.consoles.find((c) => c.console_id === ctx.session.active_console_id)?.picture) || ctx.user.picture,
           verified: !!ctx.user.email_verified,
           console_id: ctx.session.active_console_id,
           console_accounts: ctx.consoles,
@@ -683,6 +706,12 @@ export default {
         .first<UserRow>();
       if (!user) return json({ error: "user_not_found" }, 400, cors);
 
+      let finalPic = user.picture;
+      if (row.console_id) {
+        const cp = await env.DB.prepare("SELECT picture FROM console_accounts WHERE console_id = ?")
+          .bind(row.console_id).first<{ picture: string }>();
+        if (cp?.picture) finalPic = cp.picture;
+      }
       const exp = now + 3600;
       const claims = {
         iss: env.ISSUER,
@@ -690,7 +719,7 @@ export default {
         sub: user.id,
         email: user.email,
         name: user.name,
-        picture: user.picture,
+        picture: finalPic,
         email_verified: !!user.email_verified,
         console_id: row.console_id,
         iat: now,
@@ -708,7 +737,7 @@ export default {
           sub: user.id,
           email: user.email,
           name: user.name,
-          picture: user.picture,
+          picture: finalPic,
           verified: !!user.email_verified,
           console_id: row.console_id,
           exp,

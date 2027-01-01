@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS console_accounts (
   user_id TEXT NOT NULL,
   label TEXT NOT NULL DEFAULT 'Default Console',
   status TEXT NOT NULL DEFAULT 'active',
+  picture TEXT DEFAULT '',
   created_at INTEGER NOT NULL,
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );

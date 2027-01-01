@@ -183,7 +183,7 @@ export function renderSignInPage(returnTo: string): string {
   );
 }
 
-export interface ConsoleAccountRow { console_id: string; label: string; status: string; }
+export interface ConsoleAccountRow { console_id: string; label: string; status: string; picture?: string; }
 export interface UserRow { id: string; email: string; name: string; picture: string; email_verified: number; has_password?: number; }
 export interface SessionRow { id: string; user_agent: string; expires_at: number; created_at: number; active_console_id: string | null; }
 
@@ -194,15 +194,19 @@ export function renderAccountHub(
   sessions: SessionRow[],
   currentSessionId: string
 ): string {
-  const avatar = user.picture && /^https:\/\//.test(user.picture)
-    ? `<img class="avatar" src="${esc(user.picture)}" alt="" referrerpolicy="no-referrer" />`
-    : `<div class="avatar">${esc((user.name || user.email).charAt(0).toUpperCase())}</div>`;
+  const renderAvatar = (src?: string, fallbackLabel?: string) => {
+    const valid = src && (/^https:\/\//.test(src) || /^data:image\/(png|jpeg|jpg|webp);base64,/.test(src));
+    if (valid) return `<img class="avatar" src="${esc(src)}" alt="" referrerpolicy="no-referrer" />`;
+    return `<div class="avatar">${esc((fallbackLabel || user.name || user.email).charAt(0).toUpperCase())}</div>`;
+  };
+  const activeConsole = consoles.find((c) => c.console_id === activeConsoleId);
+  const avatar = renderAvatar(activeConsole?.picture || user.picture, user.name || user.email);
 
   const consoleRows = consoles.length
     ? consoles.map((c) => {
         const isAct = c.console_id === activeConsoleId;
         return `<div class="acc-row ${isAct ? "active" : ""}">
-          ${avatar}
+          ${renderAvatar(c.picture || user.picture, c.label)}
           <div class="acc-info">
             <b>${esc(c.label)}</b>
             <span>${esc(user.email)}</span>
@@ -210,6 +214,7 @@ export function renderAccountHub(
           </div>
           <div class="acts">
             ${isAct ? `<span style="font-size:12px;font-weight:700;color:var(--pri)">Active</span>` : `<button class="btn ghost sm" onclick="switchConsole('${esc(c.console_id)}')">Switch</button>`}
+            <button class="btn ghost sm" onclick="openPicPicker('${esc(c.console_id)}')">Photo</button>
             <button class="btn ghost sm" onclick="renameConsole('${esc(c.console_id)}','${esc(c.label)}')">Rename</button>
             <button class="btn danger sm" onclick="deleteConsole('${esc(c.console_id)}')">Delete</button>
           </div>
@@ -255,6 +260,50 @@ export function renderAccountHub(
     </div>
     ${consoleRows}
   </div>
+
+
+<input type="file" id="cidPicFile" accept="image/png,image/jpeg,image/webp" style="display:none" />
+<script>
+var _targetCid = "";
+function openPicPicker(cid){
+  _targetCid = cid;
+  var mode = prompt("Profile picture for "+cid+"\n1 = Upload photo from phone/PC\n2 = Paste https:// image URL\n3 = Reset to default", "1");
+  if (!mode) return;
+  mode = mode.trim();
+  if (mode === "1") {
+    var inp = document.getElementById("cidPicFile");
+    inp.value = "";
+    inp.click();
+  } else if (mode === "2") {
+    var url = prompt("Paste https:// image URL:");
+    if (!url) return;
+    post("/api/console/picture",{console_id:cid,picture:url.trim()}).then(function(){location.reload();}).catch(function(e){alert(e.message);});
+  } else if (mode === "3") {
+    post("/api/console/picture",{console_id:cid,picture:""}).then(function(){location.reload();}).catch(function(e){alert(e.message);});
+  }
+}
+document.getElementById("cidPicFile").addEventListener("change", function(ev){
+  var file = ev.target.files && ev.target.files[0];
+  if (!file || !_targetCid) return;
+  var reader = new FileReader();
+  reader.onload = function(e){
+    var img = new Image();
+    img.onload = function(){
+      var size = 192;
+      var canvas = document.createElement("canvas");
+      canvas.width = size; canvas.height = size;
+      var ctx = canvas.getContext("2d");
+      var s = Math.min(img.width, img.height);
+      var sx = (img.width - s) / 2, sy = (img.height - s) / 2;
+      ctx.drawImage(img, sx, sy, s, s, 0, 0, size, size);
+      var dataUrl = canvas.toDataURL("image/jpeg", 0.82);
+      post("/api/console/picture",{console_id:_targetCid,picture:dataUrl}).then(function(){location.reload();}).catch(function(ex){alert(ex.message);});
+    };
+    img.src = e.target.result;
+  };
+  reader.readAsDataURL(file);
+});
+</script>
 
   <div class="section">
     <b style="font-size:15px">Security &amp; Password</b>
@@ -331,9 +380,11 @@ export function renderConsentPage(opts: {
   appName: string; clientId: string; redirectUri: string; scope: string; state: string;
   codeChallenge: string; codeChallengeMethod: string; user: UserRow; consoles: ConsoleAccountRow[]; requireConsoleId: boolean;
 }): string {
-  const avatar = opts.user.picture && /^https:\/\//.test(opts.user.picture)
-    ? `<img class="avatar" src="${esc(opts.user.picture)}" alt="" referrerpolicy="no-referrer" />`
-    : `<div class="avatar">${esc((opts.user.name || opts.user.email).charAt(0).toUpperCase())}</div>`;
+  const mkAv = (src?: string, lbl?: string) => {
+    const ok = src && (/^https:\/\//.test(src) || /^data:image\/(png|jpeg|jpg|webp);base64,/.test(src));
+    return ok ? `<img class="avatar" src="${esc(src)}" alt="" referrerpolicy="no-referrer" />` : `<div class="avatar">${esc((lbl || opts.user.name || opts.user.email).charAt(0).toUpperCase())}</div>`;
+  };
+  const avatar = mkAv(opts.user.picture, opts.user.name || opts.user.email);
 
   const choices = [
     ...(!opts.requireConsoleId
@@ -346,7 +397,7 @@ export function renderConsentPage(opts: {
     ...opts.consoles.map(
       (c, i) => `<label class="acc-row" style="cursor:pointer;margin:0 0 10px">
         <input type="radio" name="console_id" value="${esc(c.console_id)}" ${opts.requireConsoleId && i === 0 ? "checked" : ""} style="width:auto" />
-        ${avatar}
+        ${mkAv(c.picture || opts.user.picture, c.label)}
         <div class="acc-info"><b>${esc(c.label)}</b><span>${esc(opts.user.email)}</span><span class="cid">${esc(c.console_id)}</span></div>
       </label>`
     ),
