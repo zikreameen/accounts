@@ -156,6 +156,10 @@ export function renderSignInPage(returnTo: string): string {
     <svg width="18" height="18" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.8 2.4 30.3 0 24 0 14.6 0 6.5 5.4 2.6 13.2l7.9 6.1C12.4 13.6 17.7 9.5 24 9.5z"/><path fill="#4285F4" d="M46.5 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.7c-.6 3-2.3 5.5-4.8 7.2l7.5 5.8c4.4-4.1 7.1-10.1 7.1-17.5z"/><path fill="#FBBC05" d="M10.5 28.7c-.5-1.5-.8-3-.8-4.7s.3-3.2.8-4.7l-7.9-6.1C.9 16.4 0 20.1 0 24s.9 7.6 2.6 10.8l7.9-6.1z"/><path fill="#34A853" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7.5-5.8c-2.1 1.4-4.9 2.3-8.4 2.3-6.3 0-11.6-4.1-13.5-9.8l-7.9 6.1C6.5 42.6 14.6 48 24 48z"/></svg>
     Continue with Google
   </a>
+  <button type="button" class="btn ghost" id="passkeyBtn" style="margin-top:10px">
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 11a4 4 0 0 1 4 4v2"/><path d="M8 15a4 4 0 0 1 8 0"/><path d="M12 3a9 9 0 0 0-9 9v3"/><path d="M21 12a9 9 0 0 0-9-9"/><path d="M12 7a5 5 0 0 1 5 5v4"/><path d="M7 12a5 5 0 0 1 5-5"/></svg>
+    Sign in with Passkey / Fingerprint
+  </button>
 </div>
 <script>
 (function(){
@@ -178,6 +182,26 @@ export function renderSignInPage(returnTo: string): string {
       location.assign(returnTo||"/");
     }catch(ex){err.textContent=ex.message;err.classList.add("show");}finally{btn.disabled=false;}
   });
+
+  function b64uToBuf(s){s=s.replace(/-/g,"+").replace(/_/g,"/");while(s.length%4)s+="=";var b=atob(s),a=new Uint8Array(b.length);for(var i=0;i<b.length;i++)a[i]=b.charCodeAt(i);return a.buffer;}
+  function bufToB64u(buf){var a=new Uint8Array(buf),s="";for(var i=0;i<a.length;i++)s+=String.fromCharCode(a[i]);return btoa(s).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");}
+  var pkBtn=document.getElementById("passkeyBtn");
+  if(pkBtn){
+    pkBtn.addEventListener("click", async function(){
+      err.classList.remove("show");
+      if(!window.PublicKeyCredential){err.textContent="Passkeys are not supported on this browser.";err.classList.add("show");return;}
+      pkBtn.disabled=true;
+      try{
+        var oRes=await fetch("/api/passkey/auth/options",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
+        var opts=await oRes.json(); if(!oRes.ok) throw new Error(opts.error||"Passkey init failed");
+        var cred=await navigator.credentials.get({publicKey:{challenge:b64uToBuf(opts.challenge),rpId:opts.rpId,userVerification:"preferred",timeout:60000}});
+        if(!cred) throw new Error("Passkey cancelled.");
+        var vRes=await fetch("/api/passkey/auth/verify",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:bufToB64u(cred.rawId),authenticatorData:bufToB64u(cred.response.authenticatorData),clientDataJSON:bufToB64u(cred.response.clientDataJSON),signature:bufToB64u(cred.response.signature)})});
+        var vData=await vRes.json(); if(!vRes.ok) throw new Error(vData.error||"Passkey verification failed");
+        location.assign(returnTo||"/");
+      }catch(ex){err.textContent=ex.message||"Passkey login failed.";err.classList.add("show");}finally{pkBtn.disabled=false;}
+    });
+  }
 })();
 </script>`
   );
@@ -186,13 +210,18 @@ export function renderSignInPage(returnTo: string): string {
 export interface ConsoleAccountRow { console_id: string; label: string; status: string; picture?: string; }
 export interface UserRow { id: string; email: string; name: string; picture: string; email_verified: number; has_password?: number; }
 export interface SessionRow { id: string; user_agent: string; expires_at: number; created_at: number; active_console_id: string | null; }
+export interface AliasRow { alias: string; label: string; status: string; forwarded_count: number; }
+export interface PasskeyRow { credential_id: string; label: string; created_at: number; }
 
 export function renderAccountHub(
   user: UserRow,
   consoles: ConsoleAccountRow[],
   activeConsoleId: string | null,
   sessions: SessionRow[],
-  currentSessionId: string
+  currentSessionId: string,
+  aliases: AliasRow[] = [],
+  passkeys: PasskeyRow[] = [],
+  shieldDomain: string = "zeaipc.info"
 ): string {
   const renderAvatar = (src?: string, fallbackLabel?: string) => {
     const valid = src && (/^https:\/\//.test(src) || /^data:image\/(png|jpeg|jpg|webp);base64,/.test(src));
@@ -305,6 +334,46 @@ document.getElementById("cidPicFile").addEventListener("change", function(ev){
 });
 </script>
 
+
+  <div class="section">
+    <div class="row-between" style="margin-bottom:10px">
+      <div>
+        <b style="font-size:15px">ZEAIPC Shield Mail (Hide My Email)</b>
+        <div style="font-size:12px;color:var(--muted)">Give websites a private <code>@${esc(shieldDomain)}</code> alias instead of your real email.</div>
+      </div>
+      <button class="btn sm" onclick="createAlias()">+ New Shield Alias</button>
+    </div>
+    ${aliases.length ? aliases.map((a) => `<div class="acc-row ${a.status === "active" ? "" : ""}">
+      <div class="acc-info">
+        <b>${esc(a.label)}</b>
+        <span class="cid">${esc(a.alias)}</span>
+        <span style="font-size:11px;margin-top:2px">${a.status === "active" ? "Active" : "Paused (blocking spam)"} · Forwarded: ${a.forwarded_count}</span>
+      </div>
+      <div class="acts">
+        <button class="btn ghost sm" onclick="navigator.clipboard.writeText('${esc(a.alias)}').then(function(){alert('Copied: ${esc(a.alias)}');})">Copy</button>
+        <button class="btn ghost sm" onclick="toggleAlias('${esc(a.alias)}','${a.status === "active" ? "paused" : "active"}')">${a.status === "active" ? "Pause" : "Resume"}</button>
+        <button class="btn danger sm" onclick="deleteAlias('${esc(a.alias)}')">Delete</button>
+      </div>
+    </div>`).join("") : `<p style="font-size:13px;color:var(--muted);margin:6px 0">No Shield aliases yet. Create one for safe OTP &amp; signup privacy!</p>`}
+  </div>
+
+  <div class="section">
+    <div class="row-between" style="margin-bottom:10px">
+      <div>
+        <b style="font-size:15px">Passkeys &amp; Fingerprint Login</b>
+        <div style="font-size:12px;color:var(--muted)">Sign in instantly with your phone fingerprint, Face ID, or laptop PIN.</div>
+      </div>
+      <button class="btn sm" onclick="addPasskey()">+ Add Passkey</button>
+    </div>
+    ${passkeys.length ? passkeys.map((p) => `<div class="acc-row">
+      <div class="acc-info">
+        <b>${esc(p.label)}</b>
+        <span style="font-size:11px">Added: ${new Date(p.created_at * 1000).toLocaleDateString()}</span>
+      </div>
+      <button class="btn danger sm" onclick="deletePasskey('${esc(p.credential_id)}')">Remove</button>
+    </div>`).join("") : `<p style="font-size:13px;color:var(--muted);margin:6px 0">No passkeys registered yet.</p>`}
+  </div>
+
   <div class="section">
     <b style="font-size:15px">Security &amp; Password</b>
     <p style="font-size:12px;color:var(--muted);margin:4px 0 10px">${user.has_password ? "Update your password for email/password sign-in." : "You signed up with Google. Set a password if you also want email/password login."}</p>
@@ -358,6 +427,54 @@ async function deleteConsole(cid){
 async function revokeSession(id){
   try{await post("/api/sessions/revoke",{session_id:id});location.reload();}catch(e){alert(e.message);}
 }
+
+async function createAlias(){
+  var label = prompt("Label for this Shield email (e.g. Shopping, News, App):", "Private Signup");
+  if (!label) return;
+  try { await post("/api/shield/create", { label: label }); location.reload(); } catch(e){ alert(e.message); }
+}
+async function toggleAlias(alias, status){
+  try { await post("/api/shield/toggle", { alias: alias, status: status }); location.reload(); } catch(e){ alert(e.message); }
+}
+async function deleteAlias(alias){
+  if (!confirm("Delete alias " + alias + "? Future emails to it will bounce.")) return;
+  try { await post("/api/shield/delete", { alias: alias }); location.reload(); } catch(e){ alert(e.message); }
+}
+function b64uToBuf(s){s=s.replace(/-/g,"+").replace(/_/g,"/");while(s.length%4)s+="=";var b=atob(s),a=new Uint8Array(b.length);for(var i=0;i<b.length;i++)a[i]=b.charCodeAt(i);return a.buffer;}
+function bufToB64u(buf){var a=new Uint8Array(buf),s="";for(var i=0;i<a.length;i++)s+=String.fromCharCode(a[i]);return btoa(s).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");}
+async function addPasskey(){
+  if (!window.PublicKeyCredential) { alert("Passkeys are not supported in this browser."); return; }
+  var label = prompt("Name this device (e.g. My Android Phone, Laptop):", "My Device");
+  if (!label) return;
+  try {
+    var opts = await post("/api/passkey/register/options", {});
+    var cred = await navigator.credentials.create({
+      publicKey: {
+        challenge: b64uToBuf(opts.challenge),
+        rp: opts.rp,
+        user: { id: b64uToBuf(opts.user.id), name: opts.user.name, displayName: opts.user.displayName },
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+        authenticatorSelection: { residentKey: "preferred", userVerification: "preferred" },
+        timeout: 60000
+      }
+    });
+    if (!cred) return;
+    var spki = cred.response.getPublicKey ? cred.response.getPublicKey() : null;
+    if (!spki) throw new Error("Browser did not return WebAuthn public key (use Chrome / Edge / Safari 16+).");
+    await post("/api/passkey/register/verify", {
+      credential_id: bufToB64u(cred.rawId),
+      public_key_spki: bufToB64u(spki),
+      label: label
+    });
+    alert("Passkey added! You can now sign in with fingerprint/Face ID.");
+    location.reload();
+  } catch(ex) { alert(ex.message || "Could not add passkey."); }
+}
+async function deletePasskey(id){
+  if (!confirm("Remove this passkey?")) return;
+  try { await post("/api/passkey/delete", { credential_id: id }); location.reload(); } catch(e){ alert(e.message); }
+}
+
 async function revokeOthers(){
   if(!confirm("Sign out all other devices?")) return;
   try{await post("/api/sessions/revoke",{all_others:true});location.reload();}catch(e){alert(e.message);}
@@ -420,6 +537,15 @@ export function renderConsentPage(opts: {
     <input type="hidden" name="code_challenge" value="${esc(opts.codeChallenge)}" />
     <input type="hidden" name="code_challenge_method" value="${esc(opts.codeChallengeMethod)}" />
     ${choices}
+    <div style="margin:14px 0;padding:12px;border-radius:12px;background:var(--soft);border:1px solid var(--line);font-size:13px">
+      <b style="display:block;margin-bottom:6px">Email Privacy</b>
+      <label style="display:flex;align-items:center;gap:8px;margin:4px 0;font-weight:500;cursor:pointer">
+        <input type="radio" name="hide_email" value="0" checked style="width:auto" /> Share my real email (${esc(opts.user.email)})
+      </label>
+      <label style="display:flex;align-items:center;gap:8px;margin:4px 0;font-weight:500;cursor:pointer">
+        <input type="radio" name="hide_email" value="1" style="width:auto" /> Hide my email (use private ZEAIPC Shield alias)
+      </label>
+    </div>
     <button type="submit" class="btn">Continue</button>
     <a class="btn ghost" href="${esc(opts.redirectUri)}?error=access_denied${opts.state ? "&state=" + encodeURIComponent(opts.state) : ""}">Cancel</a>
   </form>

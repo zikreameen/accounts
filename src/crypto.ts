@@ -97,3 +97,62 @@ export async function verifyJwt(token: string, secret: string): Promise<Record<s
     return null;
   }
 }
+
+export function generateShieldAlias(domain: string): string {
+  const chars = "abcdefghijkmnpqrstuvwxyz23456789";
+  const arr = new Uint8Array(7);
+  crypto.getRandomValues(arr);
+  let slug = "";
+  for (let i = 0; i < arr.length; i++) slug += chars[arr[i] % chars.length];
+  return `s-${slug}@${domain}`;
+}
+
+function derToRawEcdsa(der: Uint8Array): Uint8Array | null {
+  // WebAuthn returns ASN.1 DER signature for ES256; Web Crypto expects 64-byte raw (r || s)
+  if (der.length === 64) return der;
+  if (der[0] !== 0x30) return null;
+  let pos = 2;
+  if (der[1] & 0x80) pos = 2 + (der[1] & 0x7f);
+  if (der[pos] !== 0x02) return null;
+  const rLen = der[pos + 1];
+  let r = der.slice(pos + 2, pos + 2 + rLen);
+  pos = pos + 2 + rLen;
+  if (der[pos] !== 0x02) return null;
+  const sLen = der[pos + 1];
+  let s = der.slice(pos + 2, pos + 2 + sLen);
+  if (r.length > 32) r = r.slice(r.length - 32);
+  if (s.length > 32) s = s.slice(s.length - 32);
+  const raw = new Uint8Array(64);
+  raw.set(r, 32 - r.length);
+  raw.set(s, 64 - s.length);
+  return raw;
+}
+
+export async function verifyWebAuthnES256(
+  spkiB64url: string,
+  authenticatorDataB64url: string,
+  clientDataJsonB64url: string,
+  signatureB64url: string
+): Promise<boolean> {
+  try {
+    const spki = b64urlDecode(spkiB64url);
+    const key = await crypto.subtle.importKey(
+      "spki",
+      spki,
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"]
+    );
+    const authData = b64urlDecode(authenticatorDataB64url);
+    const clientData = b64urlDecode(clientDataJsonB64url);
+    const clientHash = new Uint8Array(await crypto.subtle.digest("SHA-256", clientData));
+    const signedData = new Uint8Array(authData.length + clientHash.length);
+    signedData.set(authData, 0);
+    signedData.set(clientHash, authData.length);
+    const sigRaw = derToRawEcdsa(b64urlDecode(signatureB64url));
+    if (!sigRaw) return false;
+    return await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, sigRaw, signedData);
+  } catch {
+    return false;
+  }
+}

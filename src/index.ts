@@ -1,6 +1,8 @@
 import {
   generateConsoleId,
+  generateShieldAlias,
   hashPassword,
+  verifyWebAuthnES256,
   randomToken,
   sha256b64url,
   signJwt,
@@ -8,7 +10,9 @@ import {
   verifyPassword,
 } from "./crypto";
 import {
+  AliasRow,
   ConsoleAccountRow,
+  PasskeyRow,
   UserRow,
   renderAccountHub,
   renderConsentPage,
@@ -26,6 +30,11 @@ export interface Env {
   JWT_SECRET: string;
   SESSION_DAYS?: string;
   MAX_CONSOLE_IDS_PER_USER?: string;
+  SHIELD_DOMAIN?: string;
+  RP_ID?: string;
+  BREVO_API_KEY?: string;
+  BREVO_SENDER_EMAIL?: string;
+  BREVO_SENDER_NAME?: string;
 }
 
 const COOKIE_NAME = "zeaipc_sso";
@@ -201,7 +210,13 @@ export default {
       const sRes = await env.DB.prepare(
         "SELECT id, user_agent, expires_at, created_at, active_console_id FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC"
       ).bind(ctx.user.id, Math.floor(Date.now() / 1000)).all<{ id: string; user_agent: string; expires_at: number; created_at: number; active_console_id: string | null }>();
-      return html(renderAccountHub(ctx.user, ctx.consoles, ctx.session.active_console_id, sRes.results || [], ctx.session.id));
+      const aRes = await env.DB.prepare(
+        "SELECT alias, label, status, forwarded_count FROM email_aliases WHERE user_id = ? ORDER BY created_at DESC"
+      ).bind(ctx.user.id).all<AliasRow>();
+      const pRes = await env.DB.prepare(
+        "SELECT credential_id, label, created_at FROM passkeys WHERE user_id = ? ORDER BY created_at DESC"
+      ).bind(ctx.user.id).all<PasskeyRow>();
+      return html(renderAccountHub(ctx.user, ctx.consoles, ctx.session.active_console_id, sRes.results || [], ctx.session.id, aRes.results || [], pRes.results || [], env.SHIELD_DOMAIN || "zeaipc.info"));
     }
 
     // 4. Sign In UI
@@ -511,6 +526,116 @@ export default {
       return json({ ok: true });
     }
 
+
+    // 9e. ZEAIPC Shield Mail (Hide My Email) APIs
+    if (url.pathname === "/api/shield/create" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "Unauthorized" }, 401);
+      const b = (await req.json().catch(() => ({}))) as { label?: string };
+      const label = (b.label || "Private Relay").trim().slice(0, 60);
+      const domain = env.SHIELD_DOMAIN || "zeaipc.info";
+      let alias = generateShieldAlias(domain);
+      for (let i = 0; i < 5; i++) {
+        const exists = await env.DB.prepare("SELECT alias FROM email_aliases WHERE alias = ?").bind(alias).first();
+        if (!exists) break;
+        alias = generateShieldAlias(domain);
+      }
+      await env.DB.prepare(
+        "INSERT INTO email_aliases (alias, user_id, label, status, forwarded_count, created_at) VALUES (?, ?, ?, 'active', 0, ?)"
+      ).bind(alias, ctx.user.id, label, Math.floor(Date.now() / 1000)).run();
+      return json({ ok: true, alias, label }, 201);
+    }
+
+    if (url.pathname === "/api/shield/toggle" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "Unauthorized" }, 401);
+      const b = (await req.json().catch(() => ({}))) as { alias?: string; status?: string };
+      const next = b.status === "paused" ? "paused" : "active";
+      await env.DB.prepare("UPDATE email_aliases SET status = ? WHERE alias = ? AND user_id = ?")
+        .bind(next, b.alias || "", ctx.user.id).run();
+      return json({ ok: true, status: next });
+    }
+
+    if (url.pathname === "/api/shield/delete" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "Unauthorized" }, 401);
+      const b = (await req.json().catch(() => ({}))) as { alias?: string };
+      await env.DB.prepare("DELETE FROM email_aliases WHERE alias = ? AND user_id = ?")
+        .bind(b.alias || "", ctx.user.id).run();
+      return json({ ok: true });
+    }
+
+    // 9f. WebAuthn Passkey / Fingerprint APIs
+    if (url.pathname === "/api/passkey/register/options" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "Unauthorized" }, 401);
+      const challenge = randomToken(32);
+      const challJwt = await signJwt({ typ: "pkreg", uid: ctx.user.id, c: challenge, exp: Math.floor(Date.now() / 1000) + 300 }, env.JWT_SECRET);
+      const rpId = env.RP_ID || url.hostname;
+      return json(
+        {
+          challenge,
+          rp: { id: rpId, name: "ZEAIPC Accounts" },
+          user: { id: b64urlEncodeStr(ctx.user.id), name: ctx.user.email, displayName: ctx.user.name },
+        },
+        200,
+        { "Set-Cookie": `zeaipc_pk=${encodeURIComponent(challJwt)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=300` }
+      );
+    }
+
+    if (url.pathname === "/api/passkey/register/verify" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "Unauthorized" }, 401);
+      const pkCookie = getCookie(req, "zeaipc_pk") || "";
+      const st = await verifyJwt(pkCookie, env.JWT_SECRET);
+      if (!st || st.typ !== "pkreg" || st.uid !== ctx.user.id) return json({ error: "Passkey challenge expired." }, 400);
+      const b = (await req.json().catch(() => ({}))) as { credential_id?: string; public_key_spki?: string; label?: string };
+      if (!b.credential_id || !b.public_key_spki) return json({ error: "Missing passkey public key." }, 400);
+      await env.DB.prepare(
+        "INSERT OR REPLACE INTO passkeys (credential_id, user_id, public_key_spki, algorithm, label, created_at) VALUES (?, ?, ?, -7, ?, ?)"
+      ).bind(b.credential_id, ctx.user.id, b.public_key_spki, (b.label || "Device Passkey").slice(0, 60), Math.floor(Date.now() / 1000)).run();
+      return json({ ok: true }, 201, { "Set-Cookie": "zeaipc_pk=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0" });
+    }
+
+    if (url.pathname === "/api/passkey/auth/options" && req.method === "POST") {
+      const challenge = randomToken(32);
+      const challJwt = await signJwt({ typ: "pkauth", c: challenge, exp: Math.floor(Date.now() / 1000) + 300 }, env.JWT_SECRET);
+      return json(
+        { challenge, rpId: env.RP_ID || url.hostname },
+        200,
+        { "Set-Cookie": `zeaipc_pk=${encodeURIComponent(challJwt)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=300` }
+      );
+    }
+
+    if (url.pathname === "/api/passkey/auth/verify" && req.method === "POST") {
+      const pkCookie = getCookie(req, "zeaipc_pk") || "";
+      const st = await verifyJwt(pkCookie, env.JWT_SECRET);
+      if (!st || st.typ !== "pkauth") return json({ error: "Passkey challenge expired." }, 400);
+      const b = (await req.json().catch(() => ({}))) as { id?: string; authenticatorData?: string; clientDataJSON?: string; signature?: string };
+      if (!b.id || !b.authenticatorData || !b.clientDataJSON || !b.signature) return json({ error: "Invalid passkey assertion." }, 400);
+      const row = await env.DB.prepare("SELECT user_id, public_key_spki FROM passkeys WHERE credential_id = ?")
+        .bind(b.id).first<{ user_id: string; public_key_spki: string }>();
+      if (!row) return json({ error: "Passkey not recognized." }, 401);
+      const okSig = await verifyWebAuthnES256(row.public_key_spki, b.authenticatorData, b.clientDataJSON, b.signature);
+      if (!okSig) return json({ error: "Passkey signature verification failed." }, 401);
+      const firstConsole = await env.DB.prepare(
+        "SELECT console_id FROM console_accounts WHERE user_id = ? AND status = 'active' ORDER BY created_at ASC LIMIT 1"
+      ).bind(row.user_id).first<{ console_id: string }>();
+      const { sid, maxAge } = await createSession(env, req, row.user_id, firstConsole?.console_id ?? null);
+      return json({ ok: true }, 200, {
+        "Set-Cookie": sessionCookie(env, sid, maxAge),
+      });
+    }
+
+    if (url.pathname === "/api/passkey/delete" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "Unauthorized" }, 401);
+      const b = (await req.json().catch(() => ({}))) as { credential_id?: string };
+      await env.DB.prepare("DELETE FROM passkeys WHERE credential_id = ? AND user_id = ?")
+        .bind(b.credential_id || "", ctx.user.id).run();
+      return json({ ok: true });
+    }
+
     // 10. OAuth Client Manager UI & API (for "Continue with ZEAIPC" apps)
     if (url.pathname === "/developers/oauth" && req.method === "GET") {
       const ctx = await getSessionCtx(req, env);
@@ -636,6 +761,20 @@ export default {
       const codeChallenge = String(fd.get("code_challenge") || "");
       const codeChallengeMethod = String(fd.get("code_challenge_method") || "S256");
       const selectedCid = String(fd.get("console_id") || "") || null;
+      const hideEmail = String(fd.get("hide_email") || "0") === "1";
+      let finalScope = scope;
+      if (hideEmail) {
+        const shieldDomain = env.SHIELD_DOMAIN || "zeaipc.info";
+        let ex = await env.DB.prepare("SELECT alias FROM email_aliases WHERE user_id = ? AND client_id = ? AND status = 'active' LIMIT 1")
+          .bind(ctx.user.id, clientId).first<{ alias: string }>();
+        if (!ex) {
+          const alias = generateShieldAlias(shieldDomain);
+          await env.DB.prepare("INSERT INTO email_aliases (alias, user_id, label, client_id, status, forwarded_count, created_at) VALUES (?, ?, ?, ?, 'active', 0, ?)")
+            .bind(alias, ctx.user.id, `OAuth: ${clientId}`, clientId, Math.floor(Date.now() / 1000)).run();
+          ex = { alias };
+        }
+        finalScope = scope + " hide_email:" + ex.alias;
+      }
 
       if (selectedCid && !ctx.consoles.some((c) => c.console_id === selectedCid)) {
         return json({ error: "invalid_console_id" }, 403);
@@ -646,7 +785,7 @@ export default {
         userId: ctx.user.id,
         consoleId: selectedCid,
         redirectUri,
-        scope,
+        scope: finalScope,
         codeChallenge,
         codeChallengeMethod,
       });
@@ -712,12 +851,14 @@ export default {
           .bind(row.console_id).first<{ picture: string }>();
         if (cp?.picture) finalPic = cp.picture;
       }
+      const hideMatch = (row.scope || "").match(/hide_email:([^\s]+)/);
+      const tokenEmail = hideMatch ? hideMatch[1] : user.email;
       const exp = now + 3600;
       const claims = {
         iss: env.ISSUER,
         aud: clientId,
         sub: user.id,
-        email: user.email,
+        email: tokenEmail,
         name: user.name,
         picture: finalPic,
         email_verified: !!user.email_verified,
@@ -735,7 +876,7 @@ export default {
         id_token: idToken,
         user: {
           sub: user.id,
-          email: user.email,
+          email: tokenEmail,
           name: user.name,
           picture: finalPic,
           verified: !!user.email_verified,
@@ -773,4 +914,60 @@ export default {
 
     return json({ error: "not_found" }, 404, cors);
   },
+  async email(message: ForwardableEmailMessage, env: Env): Promise<void> {
+    await handleIncomingEmail(message, env);
+  },
 };
+
+function b64urlEncodeStr(str: string): string {
+  const bytes = new TextEncoder().encode(str);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+// Cloudflare Email Worker handler for ZEAIPC Shield Mail (*@zeaipc.info -> real email via Brevo Free API or native forward)
+async function handleIncomingEmail(message: ForwardableEmailMessage, env: Env): Promise<void> {
+  const toAddr = (message.to || "").trim().toLowerCase();
+  const row = await env.DB.prepare(
+    "SELECT a.alias, a.status, u.email AS owner_email FROM email_aliases a JOIN users u ON u.id = a.user_id WHERE LOWER(a.alias) = ?"
+  ).bind(toAddr).first<{ alias: string; status: string; owner_email: string }>();
+
+  if (!row || row.status !== "active") {
+    message.setReject("Shield Mail alias is inactive or does not exist.");
+    return;
+  }
+
+  await env.DB.prepare("UPDATE email_aliases SET forwarded_count = forwarded_count + 1 WHERE alias = ?")
+    .bind(row.alias).run();
+
+  if (env.BREVO_API_KEY) {
+    const rawText = await new Response(message.raw).text();
+    const subject = message.headers.get("subject") || "(No subject)";
+    const fromOrig = message.from || "unknown@sender";
+    const bodySplit = rawText.indexOf("\r\n\r\n");
+    const bodyPreview = bodySplit >= 0 ? rawText.slice(bodySplit + 4, bodySplit + 25000) : rawText.slice(0, 25000);
+    await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: {
+        "api-key": env.BREVO_API_KEY,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        sender: {
+          name: env.BREVO_SENDER_NAME || "ZEAIPC Shield Mail",
+          email: env.BREVO_SENDER_EMAIL || "relay@zeaipc.info",
+        },
+        to: [{ email: row.owner_email }],
+        subject: `[Shield: ${row.alias}] ${subject}`,
+        textContent: `Forwarded privately by ZEAIPC Shield Mail\nOriginal sender: ${fromOrig}\nAlias: ${row.alias}\n\n---\n${bodyPreview}`,
+      }),
+    });
+    return;
+  }
+
+  // Fallback: Cloudflare native forwarding (works when destination email is verified in Cloudflare Email Routing)
+  await message.forward(row.owner_email);
+}
+

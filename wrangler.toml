@@ -26,6 +26,12 @@ ISSUER = "https://accounts.zeaipc.in"
 JWT_SECRET = "ZEAIPC0786ARMAN277209ACCOUNTS1234567890"
 MAX_CONSOLE_IDS_PER_USER = "10"
 SESSION_DAYS = "14"
+SHIELD_DOMAIN = "zeaipc.info"
+RP_ID = "zeaipc.in"
+BREVO_SENDER_EMAIL = "relay@zeaipc.info"
+BREVO_SENDER_NAME = "ZEAIPC Shield Mail"
+# Optional secret for forwarding Shield Mail to ANY email via Brevo free API:
+#   npx wrangler secret put BREVO_API_KEY
 
 # Set secrets via CLI (NEVER commit secrets here!):
 #   npx wrangler secret put GOOGLE_CLIENT_SECRET
