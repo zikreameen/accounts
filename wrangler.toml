@@ -23,7 +23,7 @@ ISSUER = "https://accounts.zeaipc.in"
 COOKIE_DOMAIN = ".zeaipc.in"
 GOOGLE_CLIENT_ID = "969730786541-uf3t3cjdt57495qgkrd9hisfvkd86cvl.apps.googleusercontent.com"
 SESSION_DAYS = "14"
-JWT_SECRET" = "ZEAIPC0786ARMAN277209ACCOUNTS1234567890'
+JWT_SECRET = "ZEAIPC0786ARMAN277209ACCOUNTS1234567890"
 MAX_CONSOLE_IDS_PER_USER = "10"
 
 # Set secrets via CLI (NEVER commit secrets here!):
