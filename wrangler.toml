@@ -1,0 +1,30 @@
+name = "zeaipc-accounts"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+
+# Serves /images/zeaipc.png and /sso-client.js directly from Cloudflare edge (FREE)
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+# Attach custom domain in Cloudflare: accounts.zeaipc.in
+routes = [
+  { pattern = "accounts.zeaipc.in", custom_domain = true }
+]
+
+# Cloudflare D1 Database (replace database_id after running: npx wrangler d1 create zeaipc-accounts-db)
+[[d1_databases]]
+binding = "DB"
+database_name = "zeaipc-accounts-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+[vars]
+ISSUER = "https://accounts.zeaipc.in"
+COOKIE_DOMAIN = ".zeaipc.in"
+GOOGLE_CLIENT_ID = "969730786541-uf3t3cjdt57495qgkrd9hisfvkd86cvl.apps.googleusercontent.com"
+SESSION_DAYS = "14"
+MAX_CONSOLE_IDS_PER_USER = "10"
+
+# Set secrets via CLI (NEVER commit secrets here!):
+#   npx wrangler secret put GOOGLE_CLIENT_SECRET
+#   npx wrangler secret put JWT_SECRET

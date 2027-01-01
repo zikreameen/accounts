@@ -1,0 +1,671 @@
+import {
+  generateConsoleId,
+  hashPassword,
+  randomToken,
+  sha256b64url,
+  signJwt,
+  verifyJwt,
+  verifyPassword,
+} from "./crypto";
+import {
+  ConsoleAccountRow,
+  UserRow,
+  renderAccountHub,
+  renderConsentPage,
+  renderOAuthAppsPage,
+  renderSignInPage,
+} from "./views";
+
+export interface Env {
+  DB: D1Database;
+  ASSETS: Fetcher;
+  ISSUER: string;
+  COOKIE_DOMAIN: string;
+  GOOGLE_CLIENT_ID: string;
+  GOOGLE_CLIENT_SECRET: string;
+  JWT_SECRET: string;
+  SESSION_DAYS?: string;
+  MAX_CONSOLE_IDS_PER_USER?: string;
+}
+
+const COOKIE_NAME = "zeaipc_sso";
+const ALLOWED_SUFFIXES = ["zeaipc.in", "zeaipc.info", "zeaipc.in.net", "zikriyonai.web.app"];
+
+function isAllowedOrigin(urlStr: string): boolean {
+  try {
+    const u = new URL(urlStr);
+    const h = u.hostname.toLowerCase();
+    if (h === "localhost" || h === "127.0.0.1") return true;
+    return ALLOWED_SUFFIXES.some((s) => h === s || h.endsWith("." + s));
+  } catch {
+    return false;
+  }
+}
+
+function corsHeaders(req: Request): Record<string, string> {
+  const origin = req.headers.get("Origin") || "";
+  if (origin && isAllowedOrigin(origin)) {
+    return {
+      "Access-Control-Allow-Origin": origin,
+      "Access-Control-Allow-Credentials": "true",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization",
+      Vary: "Origin",
+    };
+  }
+  return {};
+}
+
+function json(data: unknown, status = 200, extra: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json", ...extra },
+  });
+}
+
+function html(body: string, status = 200): Response {
+  return new Response(body, {
+    status,
+    headers: { "Content-Type": "text/html; charset=utf-8" },
+  });
+}
+
+function getCookie(req: Request, name: string): string | null {
+  const raw = req.headers.get("Cookie") || "";
+  const m = raw.match(new RegExp("(?:^|;\\s*)" + name + "=([^;]+)"));
+  return m ? decodeURIComponent(m[1]) : null;
+}
+
+function sessionCookie(env: Env, value: string, maxAge: number): string {
+  const dom = env.COOKIE_DOMAIN ? `; Domain=${env.COOKIE_DOMAIN}` : "";
+  return `${COOKIE_NAME}=${encodeURIComponent(value)}; Path=/${dom}; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAge}`;
+}
+
+function clearCookie(env: Env): string {
+  const dom = env.COOKIE_DOMAIN ? `; Domain=${env.COOKIE_DOMAIN}` : "";
+  return `${COOKIE_NAME}=; Path=/${dom}; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
+}
+
+async function getSessionCtx(req: Request, env: Env) {
+  const sid = getCookie(req, COOKIE_NAME);
+  if (!sid) return null;
+  const now = Math.floor(Date.now() / 1000);
+  const sess = await env.DB.prepare(
+    "SELECT id, user_id, active_console_id, expires_at FROM sessions WHERE id = ? AND expires_at > ?"
+  )
+    .bind(sid, now)
+    .first<{ id: string; user_id: string; active_console_id: string | null; expires_at: number }>();
+  if (!sess) return null;
+
+  const user = await env.DB.prepare(
+    "SELECT id, email, name, picture, email_verified FROM users WHERE id = ?"
+  )
+    .bind(sess.user_id)
+    .first<UserRow>();
+  if (!user) return null;
+
+  const consolesRes = await env.DB.prepare(
+    "SELECT console_id, label, status FROM console_accounts WHERE user_id = ? AND status = 'active' ORDER BY created_at ASC"
+  )
+    .bind(user.id)
+    .all<ConsoleAccountRow>();
+
+  return { session: sess, user, consoles: consolesRes.results || [] };
+}
+
+async function createSession(env: Env, req: Request, userId: string, activeConsoleId: string | null) {
+  const days = parseInt(env.SESSION_DAYS || "14", 10);
+  const maxAge = days * 86400;
+  const now = Math.floor(Date.now() / 1000);
+  const sid = randomToken(32);
+  await env.DB.prepare(
+    "INSERT INTO sessions (id, user_id, active_console_id, user_agent, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+  )
+    .bind(sid, userId, activeConsoleId, (req.headers.get("User-Agent") || "").slice(0, 200), now + maxAge, now)
+    .run();
+  return { sid, maxAge };
+}
+
+async function issueAuthCode(env: Env, params: {
+  clientId: string;
+  userId: string;
+  consoleId: string | null;
+  redirectUri: string;
+  scope: string;
+  codeChallenge: string;
+  codeChallengeMethod: string;
+}) {
+  const rawCode = randomToken(32);
+  const codeHash = await sha256b64url(rawCode);
+  const now = Math.floor(Date.now() / 1000);
+  await env.DB.prepare(
+    "INSERT INTO auth_codes (code_hash, client_id, user_id, console_id, redirect_uri, scope, code_challenge, code_challenge_method, expires_at, used) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)"
+  )
+    .bind(
+      codeHash,
+      params.clientId,
+      params.userId,
+      params.consoleId,
+      params.redirectUri,
+      params.scope,
+      params.codeChallenge,
+      params.codeChallengeMethod,
+      now + 120
+    )
+    .run();
+  return rawCode;
+}
+
+export default {
+  async fetch(req: Request, env: Env): Promise<Response> {
+    const url = new URL(req.url);
+    const cors = corsHeaders(req);
+
+    if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+
+    // Serve static assets (/images/zeaipc.png, /sso-client.js)
+    if (url.pathname.startsWith("/images/") || url.pathname === "/sso-client.js") {
+      return env.ASSETS.fetch(req);
+    }
+
+    // 1. Health check (for UptimeRobot)
+    if (url.pathname === "/health") {
+      return json({ service: "accounts.zeaipc.in", status: "ok", ts: Date.now() }, 200, cors);
+    }
+
+    // 2. OpenID Connect Discovery
+    if (url.pathname === "/.well-known/openid-configuration") {
+      const iss = env.ISSUER;
+      return json({
+        issuer: iss,
+        authorization_endpoint: `${iss}/oauth/authorize`,
+        token_endpoint: `${iss}/oauth/token`,
+        userinfo_endpoint: `${iss}/oauth/userinfo`,
+        end_session_endpoint: `${iss}/oauth/logout`,
+        jwks_uri: `${iss}/.well-known/jwks.json`,
+        response_types_supported: ["code"],
+        grant_types_supported: ["authorization_code"],
+        code_challenge_methods_supported: ["S256"],
+        scopes_supported: ["openid", "email", "profile", "console_id"],
+      }, 200, cors);
+    }
+
+    if (url.pathname === "/.well-known/jwks.json") {
+      return json({ keys: [] }, 200, cors);
+    }
+
+    // 3. Home / Account Hub
+    if (url.pathname === "/" || url.pathname === "/account") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return Response.redirect(`${env.ISSUER}/signin`, 302);
+      return html(renderAccountHub(ctx.user, ctx.consoles, ctx.session.active_console_id));
+    }
+
+    // 4. Sign In UI
+    if (url.pathname === "/signin" && req.method === "GET") {
+      const rawReturn = url.searchParams.get("return_to") || "/";
+      const safeReturn = rawReturn.startsWith("/") ? rawReturn : isAllowedOrigin(rawReturn) ? rawReturn : "/";
+      const ctx = await getSessionCtx(req, env);
+      if (ctx) return Response.redirect(new URL(safeReturn, env.ISSUER).toString(), 302);
+      return html(renderSignInPage(safeReturn));
+    }
+
+    // 5. Email + Password Signup
+    if (url.pathname === "/api/auth/signup" && req.method === "POST") {
+      const body = (await req.json().catch(() => ({}))) as { name?: string; email?: string; password?: string };
+      const email = (body.email || "").trim().toLowerCase();
+      const password = body.password || "";
+      const name = (body.name || "").trim() || email.split("@")[0];
+      if (!email.includes("@") || password.length < 6) {
+        return json({ error: "Valid email and password (min 6 chars) required." }, 400);
+      }
+      const existing = await env.DB.prepare("SELECT id FROM users WHERE email = ?").bind(email).first();
+      if (existing) return json({ error: "An account with this email already exists." }, 409);
+
+      const userId = "usr_" + randomToken(12);
+      const pwHash = await hashPassword(password);
+      const now = Math.floor(Date.now() / 1000);
+      await env.DB.prepare(
+        "INSERT INTO users (id, email, name, password_hash, email_verified, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)"
+      )
+        .bind(userId, email, name, pwHash, now, now)
+        .run();
+
+      const { sid, maxAge } = await createSession(env, req, userId, null);
+      return json(
+        { ok: true, user: { id: userId, email, name } },
+        201,
+        { "Set-Cookie": sessionCookie(env, sid, maxAge) }
+      );
+    }
+
+    // 6. Email + Password Login
+    if (url.pathname === "/api/auth/login" && req.method === "POST") {
+      const body = (await req.json().catch(() => ({}))) as { email?: string; password?: string };
+      const email = (body.email || "").trim().toLowerCase();
+      const password = body.password || "";
+      const user = await env.DB.prepare(
+        "SELECT id, email, name, password_hash FROM users WHERE email = ?"
+      )
+        .bind(email)
+        .first<{ id: string; email: string; name: string; password_hash: string | null }>();
+      if (!user || !user.password_hash || !(await verifyPassword(password, user.password_hash))) {
+        return json({ error: "Invalid email or password." }, 401);
+      }
+      const firstConsole = await env.DB.prepare(
+        "SELECT console_id FROM console_accounts WHERE user_id = ? AND status = 'active' ORDER BY created_at ASC LIMIT 1"
+      )
+        .bind(user.id)
+        .first<{ console_id: string }>();
+
+      const { sid, maxAge } = await createSession(env, req, user.id, firstConsole?.console_id ?? null);
+      return json(
+        { ok: true, user: { id: user.id, email: user.email, name: user.name } },
+        200,
+        { "Set-Cookie": sessionCookie(env, sid, maxAge) }
+      );
+    }
+
+    // 7. Google SSO Redirect
+    if (url.pathname === "/auth/google" && req.method === "GET") {
+      const rawReturn = url.searchParams.get("return_to") || "/";
+      const safeReturn = rawReturn.startsWith("/") ? rawReturn : isAllowedOrigin(rawReturn) ? rawReturn : "/";
+      const state = await signJwt(
+        { typ: "gstate", return_to: safeReturn, exp: Math.floor(Date.now() / 1000) + 600 },
+        env.JWT_SECRET
+      );
+      const g = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+      g.searchParams.set("client_id", env.GOOGLE_CLIENT_ID);
+      g.searchParams.set("redirect_uri", `${env.ISSUER}/callback/google`);
+      g.searchParams.set("response_type", "code");
+      g.searchParams.set("scope", "openid email profile");
+      g.searchParams.set("state", state);
+      g.searchParams.set("prompt", "select_account");
+      return Response.redirect(g.toString(), 302);
+    }
+
+    // 8. Google SSO Callback
+    if (url.pathname === "/callback/google" && req.method === "GET") {
+      const code = url.searchParams.get("code");
+      const rawState = url.searchParams.get("state") || "";
+      const st = await verifyJwt(rawState, env.JWT_SECRET);
+      if (!st || st.typ !== "gstate" || !code) {
+        return Response.redirect(`${env.ISSUER}/signin`, 302);
+      }
+
+      const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          code,
+          client_id: env.GOOGLE_CLIENT_ID,
+          client_secret: env.GOOGLE_CLIENT_SECRET || "",
+          redirect_uri: `${env.ISSUER}/callback/google`,
+          grant_type: "authorization_code",
+        }),
+      });
+      const tokenData = (await tokenRes.json()) as { access_token?: string };
+      if (!tokenRes.ok || !tokenData.access_token) {
+        return Response.redirect(`${env.ISSUER}/signin`, 302);
+      }
+
+      const pRes = await fetch("https://openidconnect.googleapis.com/v1/userinfo", {
+        headers: { Authorization: `Bearer ${tokenData.access_token}` },
+      });
+      const profile = (await pRes.json()) as {
+        sub?: string;
+        email?: string;
+        name?: string;
+        picture?: string;
+        email_verified?: boolean;
+      };
+      if (!pRes.ok || !profile.email || !profile.sub) {
+        return Response.redirect(`${env.ISSUER}/signin`, 302);
+      }
+
+      const email = profile.email.toLowerCase();
+      const now = Math.floor(Date.now() / 1000);
+      let user = await env.DB.prepare("SELECT id FROM users WHERE email = ? OR google_sub = ?")
+        .bind(email, profile.sub)
+        .first<{ id: string }>();
+
+      let userId: string;
+      if (!user) {
+        userId = "usr_" + randomToken(12);
+        await env.DB.prepare(
+          "INSERT INTO users (id, email, name, google_sub, picture, email_verified, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+          .bind(userId, email, profile.name || email, profile.sub, profile.picture || "", profile.email_verified ? 1 : 0, now, now)
+          .run();
+      } else {
+        userId = user.id;
+        await env.DB.prepare(
+          "UPDATE users SET google_sub = ?, picture = COALESCE(NULLIF(?, ''), picture), email_verified = 1, updated_at = ? WHERE id = ?"
+        )
+          .bind(profile.sub, profile.picture || "", now, userId)
+          .run();
+      }
+
+      const firstConsole = await env.DB.prepare(
+        "SELECT console_id FROM console_accounts WHERE user_id = ? AND status = 'active' ORDER BY created_at ASC LIMIT 1"
+      )
+        .bind(userId)
+        .first<{ console_id: string }>();
+
+      const { sid, maxAge } = await createSession(env, req, userId, firstConsole?.console_id ?? null);
+      const returnTo = typeof st.return_to === "string" ? st.return_to : "/";
+      const target = returnTo.startsWith("/") ? `${env.ISSUER}${returnTo}` : returnTo;
+
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: target,
+          "Set-Cookie": sessionCookie(env, sid, maxAge),
+        },
+      });
+    }
+
+    // 9. Multi-Account Console ID APIs
+    if (url.pathname === "/api/console/create" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "Unauthorized" }, 401);
+      const max = parseInt(env.MAX_CONSOLE_IDS_PER_USER || "10", 10);
+      if (ctx.consoles.length >= max) {
+        return json({ error: `Maximum ${max} Console IDs allowed per email.` }, 400);
+      }
+      const body = (await req.json().catch(() => ({}))) as { label?: string };
+      const label = (body.label || "Workspace").trim().slice(0, 60);
+
+      let cid = generateConsoleId();
+      for (let i = 0; i < 5; i++) {
+        const exists = await env.DB.prepare("SELECT console_id FROM console_accounts WHERE console_id = ?").bind(cid).first();
+        if (!exists) break;
+        cid = generateConsoleId();
+      }
+
+      const now = Math.floor(Date.now() / 1000);
+      await env.DB.prepare(
+        "INSERT INTO console_accounts (console_id, user_id, label, status, created_at) VALUES (?, ?, ?, 'active', ?)"
+      )
+        .bind(cid, ctx.user.id, label, now)
+        .run();
+
+      await env.DB.prepare("UPDATE sessions SET active_console_id = ? WHERE id = ?")
+        .bind(cid, ctx.session.id)
+        .run();
+
+      return json({ ok: true, console_id: cid, label }, 201);
+    }
+
+    if (url.pathname === "/api/console/switch" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "Unauthorized" }, 401);
+      const body = (await req.json().catch(() => ({}))) as { console_id?: string | null };
+      const target = body.console_id || null;
+      if (target) {
+        const owns = ctx.consoles.some((c) => c.console_id === target);
+        if (!owns) return json({ error: "Console ID not found for this account." }, 403);
+      }
+      await env.DB.prepare("UPDATE sessions SET active_console_id = ? WHERE id = ?")
+        .bind(target, ctx.session.id)
+        .run();
+      return json({ ok: true, active_console_id: target });
+    }
+
+    // 10. OAuth Client Manager UI & API (for "Continue with ZEAIPC" apps)
+    if (url.pathname === "/developers/oauth" && req.method === "GET") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return Response.redirect(`${env.ISSUER}/signin?return_to=/developers/oauth`, 302);
+      const res = await env.DB.prepare(
+        "SELECT client_id, app_name, redirect_uris FROM oauth_clients WHERE owner_user_id = ? ORDER BY created_at DESC"
+      )
+        .bind(ctx.user.id)
+        .all<{ client_id: string; app_name: string; redirect_uris: string }>();
+      return html(renderOAuthAppsPage(res.results || []));
+    }
+
+    if (url.pathname === "/api/oauth/clients" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "Unauthorized" }, 401);
+      const body = (await req.json().catch(() => ({}))) as { app_name?: string; redirect_uris?: string[] };
+      const appName = (body.app_name || "").trim().slice(0, 80);
+      const uris = Array.isArray(body.redirect_uris) ? body.redirect_uris.filter((u) => u.startsWith("https://") || u.startsWith("http://localhost")) : [];
+      if (!appName || !uris.length) return json({ error: "App name and at least one valid redirect URI required." }, 400);
+
+      const clientId = "zapp_" + randomToken(10);
+      const clientSecret = "zsec_" + randomToken(24);
+      const secretHash = await sha256b64url(clientSecret);
+      await env.DB.prepare(
+        "INSERT INTO oauth_clients (client_id, client_secret_hash, app_name, redirect_uris, is_first_party, owner_user_id, created_at) VALUES (?, ?, ?, ?, 0, ?, ?)"
+      )
+        .bind(clientId, secretHash, appName, JSON.stringify(uris), ctx.user.id, Math.floor(Date.now() / 1000))
+        .run();
+
+      return json({ ok: true, client_id: clientId, client_secret: clientSecret, redirect_uris: uris }, 201);
+    }
+
+    // 11. Silent SSO Session Check (auto-login across zeaipc.in, zeaipc.info, etc.)
+    if (url.pathname === "/oauth/session" && req.method === "GET") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ authenticated: false, user: null }, 200, cors);
+      return json({
+        authenticated: true,
+        user: {
+          sub: ctx.user.id,
+          email: ctx.user.email,
+          name: ctx.user.name,
+          picture: ctx.user.picture,
+          verified: !!ctx.user.email_verified,
+          console_id: ctx.session.active_console_id,
+          console_accounts: ctx.consoles,
+          exp: ctx.session.expires_at,
+        },
+      }, 200, cors);
+    }
+
+    // 12. OAuth2 Authorization Endpoint ("Continue with ZEAIPC")
+    if (url.pathname === "/oauth/authorize" && req.method === "GET") {
+      const clientId = url.searchParams.get("client_id") || "";
+      const redirectUri = url.searchParams.get("redirect_uri") || "";
+      const scope = url.searchParams.get("scope") || "openid email profile";
+      const state = url.searchParams.get("state") || "";
+      const codeChallenge = url.searchParams.get("code_challenge") || "";
+      const codeChallengeMethod = url.searchParams.get("code_challenge_method") || "S256";
+
+      const client = await env.DB.prepare(
+        "SELECT client_id, app_name, redirect_uris, is_first_party, require_console_id FROM oauth_clients WHERE client_id = ?"
+      )
+        .bind(clientId)
+        .first<{ client_id: string; app_name: string; redirect_uris: string; is_first_party: number; require_console_id: number }>();
+      if (!client) return json({ error: "invalid_client" }, 400);
+
+      const allowedUris = JSON.parse(client.redirect_uris) as string[];
+      if (!allowedUris.includes(redirectUri)) {
+        return json({ error: "invalid_redirect_uri", error_description: "Redirect URI not registered for this client." }, 400);
+      }
+      if (!codeChallenge || codeChallengeMethod !== "S256") {
+        return json({ error: "invalid_request", error_description: "PKCE S256 code_challenge is required." }, 400);
+      }
+
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) {
+        return Response.redirect(`${env.ISSUER}/signin?return_to=${encodeURIComponent(url.pathname + url.search)}`, 302);
+      }
+
+      // First-party apps with only 1 mode can auto-consent; otherwise show account/Console-ID picker!
+      if (client.is_first_party && ctx.consoles.length === 0 && !client.require_console_id) {
+        const code = await issueAuthCode(env, {
+          clientId,
+          userId: ctx.user.id,
+          consoleId: null,
+          redirectUri,
+          scope,
+          codeChallenge,
+          codeChallengeMethod,
+        });
+        const back = new URL(redirectUri);
+        back.searchParams.set("code", code);
+        if (state) back.searchParams.set("state", state);
+        return Response.redirect(back.toString(), 302);
+      }
+
+      return html(
+        renderConsentPage({
+          appName: client.app_name,
+          clientId,
+          redirectUri,
+          scope,
+          state,
+          codeChallenge,
+          codeChallengeMethod,
+          user: ctx.user,
+          consoles: ctx.consoles,
+          requireConsoleId: !!client.require_console_id,
+        })
+      );
+    }
+
+    // 13. Consent Submit -> issue one-time Authorization Code
+    if (url.pathname === "/oauth/consent" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return Response.redirect(`${env.ISSUER}/signin`, 302);
+      const fd = await req.formData();
+      const clientId = String(fd.get("client_id") || "");
+      const redirectUri = String(fd.get("redirect_uri") || "");
+      const scope = String(fd.get("scope") || "openid email profile");
+      const state = String(fd.get("state") || "");
+      const codeChallenge = String(fd.get("code_challenge") || "");
+      const codeChallengeMethod = String(fd.get("code_challenge_method") || "S256");
+      const selectedCid = String(fd.get("console_id") || "") || null;
+
+      if (selectedCid && !ctx.consoles.some((c) => c.console_id === selectedCid)) {
+        return json({ error: "invalid_console_id" }, 403);
+      }
+
+      const code = await issueAuthCode(env, {
+        clientId,
+        userId: ctx.user.id,
+        consoleId: selectedCid,
+        redirectUri,
+        scope,
+        codeChallenge,
+        codeChallengeMethod,
+      });
+      const back = new URL(redirectUri);
+      back.searchParams.set("code", code);
+      if (state) back.searchParams.set("state", state);
+      return Response.redirect(back.toString(), 302);
+    }
+
+    // 14. OAuth2 Token Exchange (PKCE verified)
+    if (url.pathname === "/oauth/token" && req.method === "POST") {
+      const ct = req.headers.get("Content-Type") || "";
+      let clientId = "", redirectUri = "", code = "", codeVerifier = "";
+      if (ct.includes("application/json")) {
+        const b = (await req.json().catch(() => ({}))) as Record<string, string>;
+        clientId = b.client_id || "";
+        redirectUri = b.redirect_uri || "";
+        code = b.code || "";
+        codeVerifier = b.code_verifier || "";
+      } else {
+        const fd = await req.formData();
+        clientId = String(fd.get("client_id") || "");
+        redirectUri = String(fd.get("redirect_uri") || "");
+        code = String(fd.get("code") || "");
+        codeVerifier = String(fd.get("code_verifier") || "");
+      }
+
+      const codeHash = await sha256b64url(code);
+      const now = Math.floor(Date.now() / 1000);
+      const row = await env.DB.prepare(
+        "SELECT * FROM auth_codes WHERE code_hash = ? AND used = 0 AND expires_at > ?"
+      )
+        .bind(codeHash, now)
+        .first<{
+          code_hash: string;
+          client_id: string;
+          user_id: string;
+          console_id: string | null;
+          redirect_uri: string;
+          scope: string;
+          code_challenge: string;
+        }>();
+
+      if (!row || row.client_id !== clientId || row.redirect_uri !== redirectUri) {
+        return json({ error: "invalid_grant", error_description: "Code invalid or expired." }, 400, cors);
+      }
+      if ((await sha256b64url(codeVerifier)) !== row.code_challenge) {
+        return json({ error: "invalid_grant", error_description: "PKCE verification failed." }, 400, cors);
+      }
+
+      await env.DB.prepare("UPDATE auth_codes SET used = 1 WHERE code_hash = ?").bind(codeHash).run();
+
+      const user = await env.DB.prepare(
+        "SELECT id, email, name, picture, email_verified FROM users WHERE id = ?"
+      )
+        .bind(row.user_id)
+        .first<UserRow>();
+      if (!user) return json({ error: "user_not_found" }, 400, cors);
+
+      const exp = now + 3600;
+      const claims = {
+        iss: env.ISSUER,
+        aud: clientId,
+        sub: user.id,
+        email: user.email,
+        name: user.name,
+        picture: user.picture,
+        email_verified: !!user.email_verified,
+        console_id: row.console_id,
+        iat: now,
+        exp,
+      };
+      const accessToken = await signJwt({ ...claims, typ: "access" }, env.JWT_SECRET);
+      const idToken = await signJwt({ ...claims, typ: "id" }, env.JWT_SECRET);
+
+      return json({
+        token_type: "Bearer",
+        expires_in: 3600,
+        access_token: accessToken,
+        id_token: idToken,
+        user: {
+          sub: user.id,
+          email: user.email,
+          name: user.name,
+          picture: user.picture,
+          verified: !!user.email_verified,
+          console_id: row.console_id,
+          exp,
+        },
+      }, 200, cors);
+    }
+
+    // 15. UserInfo Endpoint (Bearer JWT)
+    if (url.pathname === "/oauth/userinfo" && req.method === "GET") {
+      const auth = req.headers.get("Authorization") || "";
+      const tok = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+      const payload = await verifyJwt(tok, env.JWT_SECRET);
+      if (!payload) return json({ error: "invalid_token" }, 401, cors);
+      return json(payload, 200, cors);
+    }
+
+    // 16. Single Sign-Out
+    if (url.pathname === "/oauth/logout" && req.method === "GET") {
+      const sid = getCookie(req, COOKIE_NAME);
+      if (sid) {
+        await env.DB.prepare("DELETE FROM sessions WHERE id = ?").bind(sid).run();
+      }
+      const next = url.searchParams.get("post_logout_redirect_uri") || "https://zeaipc.in/";
+      const safeNext = isAllowedOrigin(next) ? next : "https://zeaipc.in/";
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: safeNext,
+          "Set-Cookie": clearCookie(env),
+        },
+      });
+    }
+
+    return json({ error: "not_found" }, 404, cors);
+  },
+};
