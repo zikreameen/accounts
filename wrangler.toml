@@ -16,7 +16,7 @@ routes = [
 [[d1_databases]]
 binding = "DB"
 database_name = "zeaipc-accounts-db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "7b73907a-b1fb-4250-a29b-318b68e67407"
 
 [vars]
 ISSUER = "https://accounts.zeaipc.in"
