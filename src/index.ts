@@ -98,7 +98,7 @@ async function getSessionCtx(req: Request, env: Env) {
   if (!sess) return null;
 
   const user = await env.DB.prepare(
-    "SELECT id, email, name, picture, email_verified FROM users WHERE id = ?"
+    "SELECT id, email, name, picture, email_verified, (CASE WHEN password_hash IS NOT NULL AND password_hash != '' THEN 1 ELSE 0 END) AS has_password FROM users WHERE id = ?"
   )
     .bind(sess.user_id)
     .first<UserRow>();
@@ -198,7 +198,10 @@ export default {
     if (url.pathname === "/" || url.pathname === "/account") {
       const ctx = await getSessionCtx(req, env);
       if (!ctx) return Response.redirect(`${env.ISSUER}/signin`, 302);
-      return html(renderAccountHub(ctx.user, ctx.consoles, ctx.session.active_console_id));
+      const sRes = await env.DB.prepare(
+        "SELECT id, user_agent, expires_at, created_at, active_console_id FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC"
+      ).bind(ctx.user.id, Math.floor(Date.now() / 1000)).all<{ id: string; user_agent: string; expires_at: number; created_at: number; active_console_id: string | null }>();
+      return html(renderAccountHub(ctx.user, ctx.consoles, ctx.session.active_console_id, sRes.results || [], ctx.session.id));
     }
 
     // 4. Sign In UI
@@ -412,6 +415,79 @@ export default {
       return json({ ok: true, active_console_id: target });
     }
 
+
+    // 9b. Console ID Rename & Delete
+    if (url.pathname === "/api/console/rename" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "Unauthorized" }, 401);
+      const b = (await req.json().catch(() => ({}))) as { console_id?: string; label?: string };
+      const label = (b.label || "").trim().slice(0, 60);
+      if (!b.console_id || !label) return json({ error: "console_id and label required." }, 400);
+      await env.DB.prepare("UPDATE console_accounts SET label = ? WHERE console_id = ? AND user_id = ?")
+        .bind(label, b.console_id, ctx.user.id).run();
+      return json({ ok: true });
+    }
+
+    if (url.pathname === "/api/console/delete" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "Unauthorized" }, 401);
+      const b = (await req.json().catch(() => ({}))) as { console_id?: string };
+      if (!b.console_id) return json({ error: "console_id required." }, 400);
+      await env.DB.prepare("DELETE FROM console_accounts WHERE console_id = ? AND user_id = ?")
+        .bind(b.console_id, ctx.user.id).run();
+      if (ctx.session.active_console_id === b.console_id) {
+        await env.DB.prepare("UPDATE sessions SET active_console_id = NULL WHERE id = ?").bind(ctx.session.id).run();
+      }
+      return json({ ok: true });
+    }
+
+    // 9c. Change / Set Password
+    if (url.pathname === "/api/auth/password" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "Unauthorized" }, 401);
+      const b = (await req.json().catch(() => ({}))) as { current_password?: string; new_password?: string };
+      const newPw = b.new_password || "";
+      if (newPw.length < 6) return json({ error: "New password must be at least 6 characters." }, 400);
+      const row = await env.DB.prepare("SELECT password_hash FROM users WHERE id = ?")
+        .bind(ctx.user.id).first<{ password_hash: string | null }>();
+      if (row?.password_hash) {
+        if (!b.current_password || !(await verifyPassword(b.current_password, row.password_hash))) {
+          return json({ error: "Current password is incorrect." }, 401);
+        }
+      }
+      const nextHash = await hashPassword(newPw);
+      await env.DB.prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
+        .bind(nextHash, Math.floor(Date.now() / 1000), ctx.user.id).run();
+      return json({ ok: true });
+    }
+
+    // 9d. Active Sessions Revoke
+    if (url.pathname === "/api/sessions/revoke" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "Unauthorized" }, 401);
+      const b = (await req.json().catch(() => ({}))) as { session_id?: string; all_others?: boolean };
+      if (b.all_others) {
+        await env.DB.prepare("DELETE FROM sessions WHERE user_id = ? AND id != ?")
+          .bind(ctx.user.id, ctx.session.id).run();
+        return json({ ok: true });
+      }
+      if (!b.session_id) return json({ error: "session_id required." }, 400);
+      await env.DB.prepare("DELETE FROM sessions WHERE id = ? AND user_id = ?")
+        .bind(b.session_id, ctx.user.id).run();
+      return json({ ok: true });
+    }
+
+    // 10b. OAuth Client Delete / Revoke
+    if (url.pathname === "/api/oauth/clients/delete" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "Unauthorized" }, 401);
+      const b = (await req.json().catch(() => ({}))) as { client_id?: string };
+      if (!b.client_id) return json({ error: "client_id required." }, 400);
+      await env.DB.prepare("DELETE FROM oauth_clients WHERE client_id = ? AND owner_user_id = ? AND is_first_party = 0")
+        .bind(b.client_id, ctx.user.id).run();
+      return json({ ok: true });
+    }
+
     // 10. OAuth Client Manager UI & API (for "Continue with ZEAIPC" apps)
     if (url.pathname === "/developers/oauth" && req.method === "GET") {
       const ctx = await getSessionCtx(req, env);
@@ -601,7 +677,7 @@ export default {
       await env.DB.prepare("UPDATE auth_codes SET used = 1 WHERE code_hash = ?").bind(codeHash).run();
 
       const user = await env.DB.prepare(
-        "SELECT id, email, name, picture, email_verified FROM users WHERE id = ?"
+        "SELECT id, email, name, picture, email_verified, (CASE WHEN password_hash IS NOT NULL AND password_hash != '' THEN 1 ELSE 0 END) AS has_password FROM users WHERE id = ?"
       )
         .bind(row.user_id)
         .first<UserRow>();
