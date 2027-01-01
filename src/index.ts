@@ -164,7 +164,7 @@ export default {
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
 
     // Serve static assets (/images/zeaipc.png, /sso-client.js)
-    if (url.pathname.startsWith("/images/") || url.pathname === "/sso-client.js") {
+    if (url.pathname.startsWith("/images/") || url.pathname === "/sso-client.js" || url.pathname === "/button.js") {
       return env.ASSETS.fetch(req);
     }
 
