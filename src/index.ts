@@ -1113,7 +1113,7 @@ async function handleIncomingEmail(message: ForwardableEmailMessage, env: Env): 
       ? parsed.html.slice(0, 100000)
       : `<div style="white-space:pre-wrap;">${escapeEmailHtml(cleanText)}</div>`;
 
-    await fetch("https://api.brevo.com/v3/smtp/email", {
+    const brevoRes = await fetch("https://api.brevo.com/v3/smtp/email", {
       method: "POST",
       headers: {
         "api-key": env.BREVO_API_KEY,
@@ -1136,6 +1136,10 @@ async function handleIncomingEmail(message: ForwardableEmailMessage, env: Env): 
         textContent: `Forwarded privately by ZEAIPC Shield Mail\nFrom: ${fromOrig}\nAlias: ${row.alias}\n\n---\n${cleanText}`,
       }),
     });
+    if (!brevoRes.ok) {
+      const errBody = await brevoRes.text().catch(() => "");
+      console.error(`[Shield Mail] Brevo send failed (${brevoRes.status}): ${errBody}`);
+    }
     return;
   }
 
