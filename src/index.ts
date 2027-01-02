@@ -237,6 +237,14 @@ export default {
       return json({ service: "accounts.zeaipc.in", status: "ok", ts: Date.now() }, 200, cors);
     }
 
+    // 1b. robots.txt — auth / OAuth / SAML endpoints ko search engines se door rakho
+    if (url.pathname === "/robots.txt") {
+      return new Response("User-agent: *\nDisallow: /\n", {
+        status: 200,
+        headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=3600" },
+      });
+    }
+
     // 2. OpenID Connect Discovery
     if (url.pathname === "/.well-known/openid-configuration") {
       const iss = env.ISSUER;
