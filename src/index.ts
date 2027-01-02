@@ -32,6 +32,7 @@ export interface Env {
   MAX_CONSOLE_IDS_PER_USER?: string;
   SHIELD_DOMAIN?: string;
   RP_ID?: string;
+  ADMIN_CONSOLE_ID?: string;
   RESEND_API_KEY?: string;
   RESEND_SENDER_EMAIL?: string;
   RESEND_SENDER_NAME?: string;
@@ -685,6 +686,8 @@ export default {
           verified: !!ctx.user.email_verified,
           console_id: ctx.session.active_console_id,
           console_accounts: ctx.consoles,
+          is_admin: isSuperAdminConsole(ctx.session.active_console_id, env),
+          role: isSuperAdminConsole(ctx.session.active_console_id, env) ? "ADMIN" : "USER",
           exp: ctx.session.expires_at,
         },
       }, 200, cors);
@@ -1108,8 +1111,10 @@ export default {
       const ctx = await getSessionCtx(req, env);
       if (!ctx) return json({ error: "unauthorized" }, 401, cors);
       const res = await env.DB.prepare(
-        "SELECT id, console_id, name, key_prefix, scopes, requests_count, last_used_at, status, created_at FROM api_keys WHERE user_id = ? ORDER BY created_at DESC"
-      ).bind(ctx.user.id).all();
+        "SELECT id, console_id, name, key_prefix, scopes, requests_count, last_used_at, status, created_at, service_id, allowed_domains, expires_at FROM api_keys WHERE user_id = ? ORDER BY created_at DESC"
+      ).bind(ctx.user.id).all().catch(() =>
+        env.DB.prepare("SELECT id, console_id, name, key_prefix, scopes, requests_count, last_used_at, status, created_at FROM api_keys WHERE user_id = ? ORDER BY created_at DESC").bind(ctx.user.id).all()
+      );
       return json({ keys: res.results || [] }, 200, cors);
     }
 
@@ -1188,6 +1193,213 @@ export default {
       const id = decodeURIComponent(url.pathname.split("/").pop() || "");
       await env.DB.prepare("DELETE FROM webhooks WHERE id = ? AND user_id = ?").bind(id, ctx.user.id).run();
       return json({ ok: true }, 200, cors);
+    }
+
+    // === v5 Enterprise Console APIs (APIs Library, Scoped Key Rotate, OAuth Branding, Audit Logs, RBAC Team, Super Admin) ===
+    if (url.pathname.startsWith("/api/dev/keys/") && url.pathname.endsWith("/rotate") && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const parts = url.pathname.split("/");
+      const oldId = decodeURIComponent(parts[parts.length - 2] || "");
+      const prev = await env.DB.prepare("SELECT id, name, scopes, console_id FROM api_keys WHERE id = ? AND user_id = ?")
+        .bind(oldId, ctx.user.id).first<{ id: string; name: string; scopes: string; console_id: string }>();
+      if (!prev) return json({ error: "API key not found" }, 404, cors);
+      const rawBytes = new Uint8Array(24);
+      crypto.getRandomValues(rawBytes);
+      const fullKey = "zca_live_" + Array.from(rawBytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+      const keyPrefix = fullKey.slice(0, 15) + "...";
+      const keyHash = await sha256Hex(fullKey);
+      const now = Math.floor(Date.now() / 1000);
+      await env.DB.prepare("UPDATE api_keys SET key_prefix = ?, key_hash = ?, status = 'active', last_used_at = ? WHERE id = ? AND user_id = ?")
+        .bind(keyPrefix, keyHash, now, oldId, ctx.user.id).run();
+      await logAudit(env, ctx.user.id, ctx.session.active_console_id || "", "api_key.rotated", prev.name, `prefix=${keyPrefix}`);
+      return json({ ok: true, id: oldId, key_prefix: keyPrefix, api_key: fullKey }, 200, cors);
+    }
+
+    if (url.pathname === "/api/enterprise/apis" && req.method === "GET") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const cid = ctx.session.active_console_id || "";
+      let saved: any[] = [];
+      try {
+        const r = await env.DB.prepare("SELECT service_id, enabled, daily_quota, requests_today FROM enabled_apis WHERE user_id = ? AND console_id = ?")
+          .bind(ctx.user.id, cid).all();
+        saved = r.results || [];
+      } catch {}
+      const map = new Map(saved.map((x: any) => [x.service_id, x]));
+      const services = ENTERPRISE_SERVICE_CATALOG.map((svc) => {
+        const row = map.get(svc.id);
+        return {
+          ...svc,
+          enabled: row ? row.enabled === 1 : svc.defaultEnabled,
+          daily_quota: row ? row.daily_quota : svc.defaultQuota,
+          requests_today: row ? row.requests_today : 0,
+        };
+      });
+      return json({ services }, 200, cors);
+    }
+
+    if (url.pathname === "/api/enterprise/apis/toggle" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const body = await req.json<any>().catch(() => ({}));
+      const serviceId = String(body.service_id || "").trim();
+      const enabled = body.enabled ? 1 : 0;
+      const svc = ENTERPRISE_SERVICE_CATALOG.find((s) => s.id === serviceId);
+      if (!svc) return json({ error: "Unknown service_id" }, 400, cors);
+      const cid = ctx.session.active_console_id || "";
+      const now = Math.floor(Date.now() / 1000);
+      await env.DB.prepare(
+        "INSERT INTO enabled_apis (user_id, console_id, service_id, enabled, daily_quota, requests_today, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?) ON CONFLICT(user_id, console_id, service_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at"
+      ).bind(ctx.user.id, cid, serviceId, enabled, svc.defaultQuota, now).run();
+      await logAudit(env, ctx.user.id, cid, enabled ? "api.enabled" : "api.disabled", svc.name, serviceId);
+      return json({ ok: true, service_id: serviceId, enabled: enabled === 1 }, 200, cors);
+    }
+
+    if (url.pathname === "/api/enterprise/branding" && req.method === "GET") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const cid = ctx.session.active_console_id || "";
+      const row = await env.DB.prepare("SELECT * FROM oauth_branding WHERE user_id = ? AND console_id = ?")
+        .bind(ctx.user.id, cid).first().catch(() => null);
+      return json({ branding: row || {
+        app_name: "ZEAIPC App",
+        logo_url: "https://accounts.zeaipc.in/images/zeaipc.png",
+        support_email: ctx.user.email,
+        homepage_url: "https://zeaipc.in",
+        privacy_url: "https://zeaipc.in/privacy",
+        terms_url: "https://zeaipc.in/terms",
+        authorized_domains: "zeaipc.in",
+        publish_status: "testing",
+        test_console_ids: cid,
+      }}, 200, cors);
+    }
+
+    if (url.pathname === "/api/enterprise/branding" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const body = await req.json<any>().catch(() => ({}));
+      const cid = ctx.session.active_console_id || "";
+      const id = "brd_" + ctx.user.id.slice(0, 8) + "_" + (cid || "default");
+      const now = Math.floor(Date.now() / 1000);
+      await env.DB.prepare(
+        "INSERT INTO oauth_branding (id, user_id, console_id, app_name, logo_url, support_email, homepage_url, privacy_url, terms_url, authorized_domains, publish_status, test_console_ids, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, console_id) DO UPDATE SET app_name=excluded.app_name, logo_url=excluded.logo_url, support_email=excluded.support_email, homepage_url=excluded.homepage_url, privacy_url=excluded.privacy_url, terms_url=excluded.terms_url, authorized_domains=excluded.authorized_domains, publish_status=excluded.publish_status, test_console_ids=excluded.test_console_ids, updated_at=excluded.updated_at"
+      ).bind(
+        id, ctx.user.id, cid,
+        String(body.app_name || "ZEAIPC App").trim().slice(0, 80),
+        String(body.logo_url || "").trim().slice(0, 300),
+        String(body.support_email || ctx.user.email).trim().slice(0, 120),
+        String(body.homepage_url || "").trim().slice(0, 200),
+        String(body.privacy_url || "").trim().slice(0, 200),
+        String(body.terms_url || "").trim().slice(0, 200),
+        String(body.authorized_domains || "").trim().slice(0, 300),
+        body.publish_status === "published" ? "published" : "testing",
+        String(body.test_console_ids || "").trim().slice(0, 300),
+        now
+      ).run();
+      await logAudit(env, ctx.user.id, cid, "oauth_branding.updated", String(body.app_name || "ZEAIPC App"), `status=${body.publish_status || "testing"}`);
+      return json({ ok: true }, 200, cors);
+    }
+
+    if (url.pathname === "/api/enterprise/oauth/clients" && req.method === "GET") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const isAdmin = isSuperAdminConsole(ctx.session.active_console_id, env);
+      const res = isAdmin
+        ? await env.DB.prepare("SELECT client_id, name, redirect_uris, is_first_party, owner_user_id, created_at FROM oauth_clients ORDER BY created_at DESC").all()
+        : await env.DB.prepare("SELECT client_id, name, redirect_uris, is_first_party, owner_user_id, created_at FROM oauth_clients WHERE owner_user_id = ? OR is_first_party = 1 ORDER BY created_at DESC").bind(ctx.user.id).all();
+      return json({ clients: res.results || [] }, 200, cors);
+    }
+
+    if (url.pathname === "/api/enterprise/oauth/clients" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const body = await req.json<any>().catch(() => ({}));
+      const name = String(body.name || "").trim().slice(0, 80);
+      const urisRaw = String(body.redirect_uris || "").split(",").map((u) => u.trim()).filter((u) => u.startsWith("https://") || u.startsWith("http://localhost") || u.startsWith("http://127.0.0.1"));
+      if (!name || !urisRaw.length) return json({ error: "App name and at least one valid redirect URI are required" }, 400, cors);
+      const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 24) || "app";
+      const rand = crypto.randomUUID().replace(/-/g, "").slice(0, 8);
+      const clientId = `${slug}-${rand}`;
+      const now = Math.floor(Date.now() / 1000);
+      await env.DB.prepare(
+        "INSERT INTO oauth_clients (client_id, name, redirect_uris, is_first_party, require_console_id, owner_user_id, created_at) VALUES (?, ?, ?, 0, ?, ?, ?)"
+      ).bind(clientId, name, JSON.stringify(urisRaw), body.require_console_id ? 1 : 0, ctx.user.id, now).run();
+      await logAudit(env, ctx.user.id, ctx.session.active_console_id || "", "oauth_client.created", name, `client_id=${clientId}`);
+      return json({ ok: true, client_id: clientId, name, redirect_uris: urisRaw }, 201, cors);
+    }
+
+    if (url.pathname.startsWith("/api/enterprise/oauth/clients/") && req.method === "DELETE") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const cid = decodeURIComponent(url.pathname.split("/").pop() || "");
+      const isAdmin = isSuperAdminConsole(ctx.session.active_console_id, env);
+      if (isAdmin) {
+        await env.DB.prepare("DELETE FROM oauth_clients WHERE client_id = ? AND is_first_party = 0").bind(cid).run();
+      } else {
+        await env.DB.prepare("DELETE FROM oauth_clients WHERE client_id = ? AND owner_user_id = ? AND is_first_party = 0").bind(cid, ctx.user.id).run();
+      }
+      await logAudit(env, ctx.user.id, ctx.session.active_console_id || "", "oauth_client.deleted", cid, "");
+      return json({ ok: true }, 200, cors);
+    }
+
+    if (url.pathname === "/api/enterprise/audit" && req.method === "GET") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const isAdmin = isSuperAdminConsole(ctx.session.active_console_id, env);
+      const res = isAdmin
+        ? await env.DB.prepare("SELECT id, console_id, action, resource, details, created_at FROM audit_logs ORDER BY created_at DESC LIMIT 100").all().catch(() => ({ results: [] }))
+        : await env.DB.prepare("SELECT id, console_id, action, resource, details, created_at FROM audit_logs WHERE user_id = ? ORDER BY created_at DESC LIMIT 50").bind(ctx.user.id).all().catch(() => ({ results: [] }));
+      return json({ logs: (res as any).results || [] }, 200, cors);
+    }
+
+    if (url.pathname === "/api/enterprise/team" && req.method === "GET") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const res = await env.DB.prepare("SELECT id, member_console_id, role, created_at FROM project_members WHERE owner_user_id = ? ORDER BY created_at DESC")
+        .bind(ctx.user.id).all().catch(() => ({ results: [] }));
+      return json({ members: (res as any).results || [] }, 200, cors);
+    }
+
+    if (url.pathname === "/api/enterprise/team" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const body = await req.json<any>().catch(() => ({}));
+      const memberCid = String(body.member_console_id || "").trim().toUpperCase();
+      const role = ["admin", "developer", "viewer"].includes(body.role) ? body.role : "developer";
+      if (!/^ZEA-[A-Z0-9-]+$/.test(memberCid)) return json({ error: "Valid Console ID required (e.g. ZEA-1234-5678)" }, 400, cors);
+      const id = "tm_" + crypto.randomUUID().replace(/-/g, "").slice(0, 14);
+      const now = Math.floor(Date.now() / 1000);
+      await env.DB.prepare("INSERT INTO project_members (id, owner_user_id, owner_console_id, member_console_id, role, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(id, ctx.user.id, ctx.session.active_console_id || "", memberCid, role, now).run();
+      await logAudit(env, ctx.user.id, ctx.session.active_console_id || "", "team.member_added", memberCid, `role=${role}`);
+      return json({ ok: true, id, member_console_id: memberCid, role }, 201, cors);
+    }
+
+    if (url.pathname.startsWith("/api/enterprise/team/") && req.method === "DELETE") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const id = decodeURIComponent(url.pathname.split("/").pop() || "");
+      await env.DB.prepare("DELETE FROM project_members WHERE id = ? AND owner_user_id = ?").bind(id, ctx.user.id).run();
+      return json({ ok: true }, 200, cors);
+    }
+
+    if (url.pathname === "/api/enterprise/admin/stats" && req.method === "GET") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      if (!isSuperAdminConsole(ctx.session.active_console_id, env)) {
+        return json({ error: "forbidden_super_admin_only" }, 403, cors);
+      }
+      const q = async (sql: string) => ((await env.DB.prepare(sql).first<{ c: number }>().catch(() => ({ c: 0 })))?.c) || 0;
+      return json({
+        super_admin_console_id: ctx.session.active_console_id,
+        users: await q("SELECT COUNT(*) AS c FROM users"),
+        console_ids: await q("SELECT COUNT(*) AS c FROM console_accounts"),
+        oauth_clients: await q("SELECT COUNT(*) AS c FROM oauth_clients"),
+        api_keys: await q("SELECT COUNT(*) AS c FROM api_keys"),
+        shield_aliases: await q("SELECT COUNT(*) AS c FROM email_aliases"),
+        shield_messages: await q("SELECT COUNT(*) AS c FROM shield_messages"),
+      }, 200, cors);
     }
 
     return json({ error: "not_found" }, 404, cors);
@@ -1536,6 +1748,106 @@ async function verifyTotpCode(secretB32: string, code: string): Promise<boolean>
     if ((await computeTotp(secretB32, step + w)) === code) return true;
   }
   return false;
+}
+
+/** Super Admin Console ID — ZEA-7308-7143 (env ADMIN_CONSOLE_ID se override ho sakta hai). */
+const DEFAULT_SUPER_ADMIN_CONSOLE_ID = "ZEA-7308-7143";
+
+function superAdminConsoleId(env: Env): string {
+  return String(env.ADMIN_CONSOLE_ID || DEFAULT_SUPER_ADMIN_CONSOLE_ID).trim().toUpperCase();
+}
+
+function isSuperAdminConsole(consoleId: string | null | undefined, env: Env): boolean {
+  if (!consoleId) return false;
+  return consoleId.trim().toUpperCase() === superAdminConsoleId(env);
+}
+
+/** Enterprise Console "APIs Library" catalog — kaun sa ZEAIPC service is Console ID ke liye on/off hai. */
+const ENTERPRISE_SERVICE_CATALOG: {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  docs_url: string;
+  defaultEnabled: boolean;
+  defaultQuota: number;
+}[] = [
+  {
+    id: "zikriyon-ai",
+    name: "Zikriyon AI",
+    description: "Chat, code and reasoning models (zikriyonai-7b) over the ZikriyonAI API.",
+    category: "ai",
+    docs_url: "https://developers.zeaipc.info/api",
+    defaultEnabled: true,
+    defaultQuota: 5000,
+  },
+  {
+    id: "zikriyondb",
+    name: "ZikriyonDB",
+    description: "Multi-tenant Rust SQL database over HTTP REST — per-database endpoint.",
+    category: "data",
+    docs_url: "https://zeaipc.in/zikriyondb",
+    defaultEnabled: true,
+    defaultQuota: 10000,
+  },
+  {
+    id: "shield-mail",
+    name: "Shield Mail",
+    description: "Private @zeaipc.info aliases with OTP viewer and Safe Reply.",
+    category: "mail",
+    docs_url: "https://accounts.zeaipc.in#shield",
+    defaultEnabled: true,
+    defaultQuota: 1000,
+  },
+  {
+    id: "zinkyte",
+    name: "Zinkyte Search",
+    description: "Hindi & Hinglish native search API with typo tolerance.",
+    category: "search",
+    docs_url: "https://zinkyte.zeaipc.in",
+    defaultEnabled: false,
+    defaultQuota: 2000,
+  },
+  {
+    id: "qabifly",
+    name: "QabiFly",
+    description: "Commerce and checkout APIs for ZEAIPC storefronts.",
+    category: "commerce",
+    docs_url: "https://zeaipc.in/qabifly",
+    defaultEnabled: false,
+    defaultQuota: 2000,
+  },
+  {
+    id: "accounts",
+    name: "ZEAIPC Accounts SSO",
+    description: "OAuth2 + PKCE identity API (openid, email, profile, console_id).",
+    category: "identity",
+    docs_url: "https://developers.zeaipc.info/sso",
+    defaultEnabled: true,
+    defaultQuota: 20000,
+  },
+];
+
+/** Enterprise audit log — console.zeaipc.in par dikhta hai (RBAC + Super Admin actions). */
+async function logAudit(
+  env: Env,
+  userId: string,
+  consoleId: string,
+  action: string,
+  resource: string,
+  details: string = ""
+): Promise<void> {
+  try {
+    const id = "aud_" + crypto.randomUUID().replace(/-/g, "").slice(0, 16);
+    await env.DB.prepare(
+      "INSERT INTO audit_logs (id, user_id, console_id, action, resource, details, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    )
+      .bind(id, userId, consoleId || "", action, String(resource || "").slice(0, 200), String(details || "").slice(0, 400), Math.floor(Date.now() / 1000))
+      .run();
+  } catch (err) {
+    // Audit log fail hone par main request fail nahi honi chahiye.
+    console.error("logAudit failed:", action, err);
+  }
 }
 
 async function sha256Hex(str: string): Promise<string> {
