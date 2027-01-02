@@ -188,7 +188,7 @@
             '<button type="button" class="zsw-thbtn" data-th="system">System</button>' +
           '</div></div>' +
           '<div class="zsw-links">' +
-            '<a class="zsw-link" href="https://zeaipc.in/dashboard">ZEAIPC Console &amp; Dashboard</a>' +
+            '<a class="zsw-link" href="https://console.zeaipc.in">ZEAIPC Console</a>' +
             '<a class="zsw-link" href="' + ISSUER + '">Manage Account &amp; Passkeys</a>' +
             '<a class="zsw-link" href="' + ISSUER + '/developers/oauth">OAuth &amp; Developer Keys</a>' +
           '</div>' +
