@@ -32,6 +32,9 @@ export interface Env {
   MAX_CONSOLE_IDS_PER_USER?: string;
   SHIELD_DOMAIN?: string;
   RP_ID?: string;
+  RESEND_API_KEY?: string;
+  RESEND_SENDER_EMAIL?: string;
+  RESEND_SENDER_NAME?: string;
   BREVO_API_KEY?: string;
   BREVO_SENDER_EMAIL?: string;
   BREVO_SENDER_NAME?: string;
@@ -912,44 +915,82 @@ export default {
       });
     }
 
-    // Live Brevo self-test endpoint (returns exact Brevo HTTP status & response without opening Brevo/CF logs)
+    // Live Shield Mail provider self-test endpoint (Resend primary, Brevo fallback)
     if (url.pathname === "/api/shield/test" && (req.method === "GET" || req.method === "POST")) {
       const sess = await getSessionCtx(req, env);
       if (!sess) return json({ ok: false, error: "unauthorized" }, 401, cors);
+
+      const resendKey = (env.RESEND_API_KEY || "").trim();
       const brevoKey = (env.BREVO_API_KEY || "").trim();
-      const senderEmail = (env.BREVO_SENDER_EMAIL || "relay@zeaipc.info").trim();
-      const senderName = (env.BREVO_SENDER_NAME || "ZEAIPC Shield Mail").trim();
-      if (!brevoKey) {
-        return json({ ok: false, error: "BREVO_API_KEY_missing", senderEmail }, 200, cors);
-      }
-      const res = await fetch("https://api.brevo.com/v3/smtp/email", {
-        method: "POST",
-        headers: {
-          "api-key": brevoKey,
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        },
-        body: JSON.stringify({
-          sender: { name: senderName, email: senderEmail },
-          to: [{ email: sess.user.email }],
-          subject: "[Shield Test] ZEAIPC Brevo Self-Check",
-          htmlContent: buildShieldHtmlEmail({
-            alias: "self-test@zeaipc.info",
-            fromOrig: senderEmail,
-            subject: "ZEAIPC Brevo Self-Check",
-            bodyHtml: `<p>Your ZEAIPC Shield Mail Brevo API connection is working properly.</p>`,
-          }),
-          textContent: "Your ZEAIPC Shield Mail Brevo API connection is working properly.",
-        }),
+      const senderEmail = (env.RESEND_SENDER_EMAIL || env.BREVO_SENDER_EMAIL || "relay@zeaipc.info").trim();
+      const senderName = (env.RESEND_SENDER_NAME || env.BREVO_SENDER_NAME || "ZEAIPC Shield Mail").trim();
+      const htmlContent = buildShieldHtmlEmail({
+        alias: "self-test@zeaipc.info",
+        fromOrig: senderEmail,
+        subject: "ZEAIPC Shield Mail Self-Check",
+        bodyHtml: `<p>Your ZEAIPC Shield Mail email relay is working properly.</p>`,
       });
-      const raw = await res.text().catch(() => "");
+      const textContent = "Your ZEAIPC Shield Mail email relay is working properly.";
+
+      if (resendKey) {
+        const res = await fetch("https://api.resend.com/emails", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${resendKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            from: `${senderName} <${senderEmail}>`,
+            to: [sess.user.email],
+            subject: "[Shield Test] ZEAIPC Resend Self-Check",
+            html: htmlContent,
+            text: textContent,
+          }),
+        });
+        const raw = await res.text().catch(() => "");
+        return json({
+          provider: "resend",
+          ok: res.ok,
+          status: res.status,
+          senderEmail,
+          keyPrefix: resendKey.slice(0, 6) + "...",
+          to: sess.user.email,
+          response: raw,
+        }, 200, cors);
+      }
+
+      if (brevoKey) {
+        const res = await fetch("https://api.brevo.com/v3/smtp/email", {
+          method: "POST",
+          headers: {
+            "api-key": brevoKey,
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+          body: JSON.stringify({
+            sender: { name: senderName, email: senderEmail },
+            to: [{ email: sess.user.email }],
+            subject: "[Shield Test] ZEAIPC Brevo Self-Check",
+            htmlContent,
+            textContent,
+          }),
+        });
+        const raw = await res.text().catch(() => "");
+        return json({
+          provider: "brevo",
+          ok: res.ok,
+          status: res.status,
+          senderEmail,
+          keyPrefix: brevoKey.slice(0, 8) + "...",
+          to: sess.user.email,
+          response: raw,
+        }, 200, cors);
+      }
+
       return json({
-        ok: res.ok,
-        status: res.status,
-        senderEmail,
-        keyPrefix: brevoKey.slice(0, 8) + "...",
-        to: sess.user.email,
-        brevoResponse: raw,
+        ok: false,
+        error: "NO_EMAIL_API_KEY_SET",
+        hint: "Set RESEND_API_KEY (recommended) in Cloudflare Worker Secrets.",
       }, 200, cors);
     }
 
@@ -1129,7 +1170,7 @@ function buildShieldHtmlEmail(params: {
 </html>`;
 }
 
-// Cloudflare Email Worker handler for ZEAIPC Shield Mail (*@zeaipc.info -> real email via Brevo Free API or native forward)
+// Cloudflare Email Worker handler for ZEAIPC Shield Mail (*@zeaipc.info -> Resend primary, Brevo optional, safe native forward fallback)
 async function handleIncomingEmail(message: ForwardableEmailMessage, env: Env): Promise<void> {
   const toAddr = (message.to || "").trim().toLowerCase();
   const row = await env.DB.prepare(
@@ -1141,21 +1182,58 @@ async function handleIncomingEmail(message: ForwardableEmailMessage, env: Env): 
     return;
   }
 
+  const resendKey = (env.RESEND_API_KEY || "").trim();
   const brevoKey = (env.BREVO_API_KEY || "").trim();
-  const senderEmail = (env.BREVO_SENDER_EMAIL || "relay@zeaipc.info").trim();
-  const senderName = (env.BREVO_SENDER_NAME || "ZEAIPC Shield Mail").trim();
+  const senderEmail = (env.RESEND_SENDER_EMAIL || env.BREVO_SENDER_EMAIL || "relay@zeaipc.info").trim();
+  const senderName = (env.RESEND_SENDER_NAME || env.BREVO_SENDER_NAME || "ZEAIPC Shield Mail").trim();
 
+  const rawText = await new Response(message.raw).text();
+  const subject = message.headers.get("subject") || "(No subject)";
+  const fromOrig = message.from || "unknown@sender";
+  const parsed = parseMimeEmail(rawText);
+  const cleanText = (parsed.text || parsed.html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() || "(Empty email body)").slice(0, 40000);
+  const bodyHtml = parsed.html
+    ? parsed.html.slice(0, 100000)
+    : `<div style="white-space:pre-wrap;">${escapeEmailHtml(cleanText)}</div>`;
+  const htmlContent = buildShieldHtmlEmail({
+    alias: row.alias,
+    fromOrig,
+    subject,
+    bodyHtml,
+  });
+  const textContent = `Forwarded privately by ZEAIPC Shield Mail\nFrom: ${fromOrig}\nAlias: ${row.alias}\n\n---\n${cleanText}`;
+
+  // 1. Primary: Resend API (free tier 3,000 emails/month, zero Read-only lock issues)
+  if (resendKey) {
+    try {
+      const res = await fetch("https://api.resend.com/emails", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${resendKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          from: `${senderName} <${senderEmail}>`,
+          to: [row.owner_email],
+          subject: `[Shield: ${row.alias}] ${subject}`,
+          html: htmlContent,
+          text: textContent,
+        }),
+      });
+      if (res.ok) {
+        await env.DB.prepare("UPDATE email_aliases SET forwarded_count = forwarded_count + 1 WHERE alias = ?")
+          .bind(row.alias).run();
+        return;
+      }
+      console.error("Resend Shield Mail failed:", res.status, await res.text().catch(() => ""));
+    } catch (err) {
+      console.error("Resend Shield Mail exception:", err);
+    }
+  }
+
+  // 2. Optional legacy: Brevo API
   if (brevoKey) {
     try {
-      const rawText = await new Response(message.raw).text();
-      const subject = message.headers.get("subject") || "(No subject)";
-      const fromOrig = message.from || "unknown@sender";
-      const parsed = parseMimeEmail(rawText);
-      const cleanText = (parsed.text || parsed.html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() || "(Empty email body)").slice(0, 40000);
-      const bodyHtml = parsed.html
-        ? parsed.html.slice(0, 100000)
-        : `<div style="white-space:pre-wrap;">${escapeEmailHtml(cleanText)}</div>`;
-
       const res = await fetch("https://api.brevo.com/v3/smtp/email", {
         method: "POST",
         headers: {
@@ -1167,30 +1245,22 @@ async function handleIncomingEmail(message: ForwardableEmailMessage, env: Env): 
           sender: { name: senderName, email: senderEmail },
           to: [{ email: row.owner_email }],
           subject: `[Shield: ${row.alias}] ${subject}`,
-          htmlContent: buildShieldHtmlEmail({
-            alias: row.alias,
-            fromOrig,
-            subject,
-            bodyHtml,
-          }),
-          textContent: `Forwarded privately by ZEAIPC Shield Mail\nFrom: ${fromOrig}\nAlias: ${row.alias}\n\n---\n${cleanText}`,
+          htmlContent,
+          textContent,
         }),
       });
-
       if (res.ok) {
         await env.DB.prepare("UPDATE email_aliases SET forwarded_count = forwarded_count + 1 WHERE alias = ?")
           .bind(row.alias).run();
         return;
       }
-
-      const errText = await res.text().catch(() => "");
-      console.error("Brevo Shield Mail failed:", res.status, errText);
+      console.error("Brevo Shield Mail failed:", res.status, await res.text().catch(() => ""));
     } catch (err) {
       console.error("Brevo Shield Mail exception:", err);
     }
   }
 
-  // Safe fallback: Cloudflare native forwarding (ensures OTP emails are not silently dropped if Brevo fails)
+  // 3. Safe fallback: Cloudflare native forwarding (ensures OTP emails are never silently dropped)
   await message.forward(row.owner_email);
   await env.DB.prepare("UPDATE email_aliases SET forwarded_count = forwarded_count + 1 WHERE alias = ?")
     .bind(row.alias).run();
