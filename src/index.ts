@@ -1742,6 +1742,53 @@ export default {
       return json({ ok: true, console_id: targetCid, status: "revoked" }, 200, cors);
     }
 
+
+    // ── v6: Admin FREE Plan Assignment for ANY Console ID & Service Scope (No Payment Needed) ──
+    if (url.pathname === "/api/admin/plans/assign" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const admin = await getAdminAccess(env, ctx.session.active_console_id);
+      if (!admin.is_admin || (admin.access_level !== "full" && !admin.permissions.includes("plans:manage"))) {
+        return json({ error: "forbidden" }, 403, cors);
+      }
+      const body = await req.json<any>().catch(() => ({}));
+      const targetCid = String(body.console_id || "").trim();
+      const planId = String(body.plan_id || "spark_free").trim();
+      const serviceScope = String(body.service_scope || "all").trim().toLowerCase();
+      const bonusCredits = Math.max(0, Math.floor(Number(body.bonus_credits || 0)));
+      const note = String(body.note || "Free plan override by Ecosystem Admin").trim().slice(0, 180);
+      const allowedScopes = new Set(["all", "zikriyonai", "zikriyondb", "api", "qabifly", "shield"]);
+      if (!targetCid || !allowedScopes.has(serviceScope)) {
+        return json({ error: "invalid_params" }, 400, cors);
+      }
+      const plan = await env.DB.prepare("SELECT id, name, daily_credits, monthly_credits FROM plans WHERE id = ?").bind(planId).first<any>();
+      if (!plan) return json({ error: "plan_not_found" }, 404, cors);
+      const now = Math.floor(Date.now() / 1000);
+      const customDaily = body.daily_credits !== undefined && body.daily_credits !== "" ? Math.max(0, Math.floor(Number(body.daily_credits))) : Number(plan.daily_credits || 100);
+      await env.DB.prepare(
+        "INSERT INTO credit_wallets (id, console_id, service_scope, plan_id, balance, daily_allowance, last_daily_reset, updated_at) VALUES (?, ?, ?, ?, ?, ?, '', ?) ON CONFLICT(console_id, service_scope) DO UPDATE SET plan_id = excluded.plan_id, daily_allowance = excluded.daily_allowance, balance = balance + ?, updated_at = excluded.updated_at"
+      ).bind("wal_" + crypto.randomUUID().slice(0, 12), targetCid, serviceScope, plan.id, bonusCredits, customDaily, now, bonusCredits).run();
+      await env.DB.prepare(
+        "INSERT INTO credit_ledger (id, console_id, service_scope, delta, tx_type, reason, granted_by, created_at) VALUES (?, ?, ?, ?, 'admin_plan_free', ?, ?, ?)"
+      ).bind("led_" + crypto.randomUUID().slice(0, 14), targetCid, serviceScope, bonusCredits, `Plan ${plan.name} assigned FREE (${customDaily}/day). ${note}`, ctx.session.active_console_id || "admin", now).run();
+      return json({ ok: true, console_id: targetCid, service_scope: serviceScope, plan_id: plan.id, plan_name: plan.name, daily_credits: customDaily, bonus_credits: bonusCredits }, 200, cors);
+    }
+
+    // ── v6: Admin Lookup All Wallets for Ecosystem Overview ──
+    if (url.pathname === "/api/admin/wallets" && req.method === "GET") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const admin = await getAdminAccess(env, ctx.session.active_console_id);
+      if (!admin.is_admin || (admin.access_level !== "full" && !admin.permissions.includes("users:view") && !admin.permissions.includes("plans:manage") && !admin.permissions.includes("credits:grant"))) {
+        return json({ error: "forbidden" }, 403, cors);
+      }
+      const res = await env.DB.prepare(
+        "SELECT console_id, service_scope, plan_id, balance, daily_allowance, last_daily_reset, updated_at FROM credit_wallets ORDER BY updated_at DESC LIMIT 100"
+      ).all<any>().catch(() => ({ results: [] as any[] }));
+      return json({ wallets: res.results || [] }, 200, cors);
+    }
+
+
     return json({ error: "not_found" }, 404, cors);
   },
   async email(message: ForwardableEmailMessage, env: Env): Promise<void> {
