@@ -37,3 +37,7 @@ SHIELD_DOMAIN = "zeaipc.info"
 # Set secrets via CLI (NEVER commit secrets here!):
 #   npx wrangler secret put GOOGLE_CLIENT_SECRET
 #   npx wrangler secret put JWT_SECRET
+
+# 5-minute uptime check Cron Trigger for status.zeaipc.in
+[triggers]
+crons = ["*/5 * * * *"]

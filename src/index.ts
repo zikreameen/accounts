@@ -686,8 +686,10 @@ export default {
           verified: !!ctx.user.email_verified,
           console_id: ctx.session.active_console_id,
           console_accounts: ctx.consoles,
-          is_admin: isSuperAdminConsole(ctx.session.active_console_id, env),
-          role: isSuperAdminConsole(ctx.session.active_console_id, env) ? "ADMIN" : "USER",
+          is_admin: (await getAdminAccess(env, ctx.session.active_console_id)).is_admin,
+          role: (await getAdminAccess(env, ctx.session.active_console_id)).is_admin ? "ADMIN" : "USER",
+          admin_access_level: (await getAdminAccess(env, ctx.session.active_console_id)).access_level,
+          admin_permissions: (await getAdminAccess(env, ctx.session.active_console_id)).permissions,
           exp: ctx.session.expires_at,
         },
       }, 200, cors);
@@ -778,7 +780,8 @@ export default {
       const state = String(fd.get("state") || "");
       const codeChallenge = String(fd.get("code_challenge") || "");
       const codeChallengeMethod = String(fd.get("code_challenge_method") || "S256");
-      const selectedCid = String(fd.get("console_id") || "") || null;
+      let selectedCid = String(fd.get("console_id") || "").trim() || null;
+      if (!selectedCid) selectedCid = ctx.session.active_console_id || ctx.consoles[0]?.console_id || null;
       const hideEmail = String(fd.get("hide_email") || "0") === "1";
       let finalScope = scope;
       if (hideEmail) {
@@ -872,6 +875,13 @@ export default {
       const hideMatch = (row.scope || "").match(/hide_email:([^\s]+)/);
       const tokenEmail = hideMatch ? hideMatch[1] : user.email;
       const exp = now + 3600;
+      let effectiveCid = row.console_id;
+      if (!effectiveCid) {
+        const fc = await env.DB.prepare("SELECT console_id FROM console_accounts WHERE user_id = ? AND status = 'active' ORDER BY created_at ASC LIMIT 1")
+          .bind(user.id).first<{ console_id: string }>();
+        effectiveCid = fc?.console_id || null;
+      }
+      const adminInfo = await getAdminAccess(env, effectiveCid);
       const claims = {
         iss: env.ISSUER,
         aud: clientId,
@@ -880,7 +890,11 @@ export default {
         name: user.name,
         picture: finalPic,
         email_verified: !!user.email_verified,
-        console_id: row.console_id,
+        console_id: effectiveCid,
+        is_admin: adminInfo.is_admin,
+        role: adminInfo.is_admin ? "ADMIN" : "USER",
+        admin_access_level: adminInfo.access_level,
+        admin_permissions: adminInfo.permissions,
         iat: now,
         exp,
       };
@@ -898,7 +912,11 @@ export default {
           name: user.name,
           picture: finalPic,
           verified: !!user.email_verified,
-          console_id: row.console_id,
+          console_id: effectiveCid,
+          is_admin: adminInfo.is_admin,
+          role: adminInfo.is_admin ? "ADMIN" : "USER",
+          admin_access_level: adminInfo.access_level,
+          admin_permissions: adminInfo.permissions,
           exp,
         },
       }, 200, cors);
@@ -1135,18 +1153,26 @@ export default {
       if (!ctx) return json({ error: "unauthorized" }, 401, cors);
       const body = await req.json<any>().catch(() => ({}));
       const name = String(body.name || "").trim().slice(0, 80) || "Untitled Key";
-      const scopes = String(body.scopes || "profile:read").trim().slice(0, 200);
+      const scopes = String(body.scopes || "profile:read").trim().slice(0, 400);
+      const envMode = body.environment === "test" ? "test" : "live";
+      const serviceId = String(body.service_id || "platform").trim().slice(0, 40);
+      const allowedDomains = String(body.allowed_domains || "").trim().slice(0, 240);
       const rawBytes = new Uint8Array(24);
       crypto.getRandomValues(rawBytes);
-      const fullKey = "zca_live_" + Array.from(rawBytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+      const prefix = envMode === "test" ? "zca_test_" : "zca_live_";
+      const fullKey = prefix + Array.from(rawBytes).map((b) => b.toString(16).padStart(2, "0")).join("");
       const keyPrefix = fullKey.slice(0, 15) + "...";
       const keyHash = await sha256Hex(fullKey);
       const id = "key_" + crypto.randomUUID().replace(/-/g, "").slice(0, 16);
       const now = Math.floor(Date.now() / 1000);
       await env.DB.prepare(
-        "INSERT INTO api_keys (id, user_id, console_id, name, key_prefix, key_hash, scopes, requests_count, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'active', ?)"
-      ).bind(id, ctx.user.id, ctx.session.active_console_id || "", name, keyPrefix, keyHash, scopes, now).run();
-      return json({ ok: true, id, name, key_prefix: keyPrefix, scopes, api_key: fullKey }, 201, cors);
+        "INSERT INTO api_keys (id, user_id, console_id, name, key_prefix, key_hash, scopes, requests_count, status, created_at, service_id, allowed_domains) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?, ?)"
+      ).bind(id, ctx.user.id, ctx.session.active_console_id || "", name, keyPrefix, keyHash, scopes, now, serviceId, allowedDomains).run().catch(() =>
+        env.DB.prepare(
+          "INSERT INTO api_keys (id, user_id, console_id, name, key_prefix, key_hash, scopes, requests_count, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'active', ?)"
+        ).bind(id, ctx.user.id, ctx.session.active_console_id || "", name, keyPrefix, keyHash, scopes, now).run()
+      );
+      return json({ ok: true, id, name, key_prefix: keyPrefix, scopes, environment: envMode, service_id: serviceId, allowed_domains: allowedDomains, api_key: fullKey }, 201, cors);
     }
 
     if (url.pathname.startsWith("/api/dev/keys/") && req.method === "DELETE") {
@@ -1414,10 +1440,214 @@ export default {
       }, 200, cors);
     }
 
+
+    // ── v5: Public Status Page API (Live Uptime + 24h checks) ──
+    if (url.pathname === "/api/status" && req.method === "GET") {
+      const checks = await env.DB.prepare(
+        "SELECT service_key, service_name, target_url, status, http_code, latency_ms, checked_at FROM service_status_logs ORDER BY checked_at DESC LIMIT 200"
+      ).all<any>().catch(() => ({ results: [] as any[] }));
+      const rows = checks.results || [];
+      const latestMap: Record<string, any> = {};
+      const historyMap: Record<string, any[]> = {};
+      for (const r of rows) {
+        if (!latestMap[r.service_key]) latestMap[r.service_key] = r;
+        if (!historyMap[r.service_key]) historyMap[r.service_key] = [];
+        if (historyMap[r.service_key].length < 24) historyMap[r.service_key].push(r);
+      }
+      const services = STATUS_TARGETS.map((t) => {
+        const latest = latestMap[t.key];
+        const hist = (historyMap[t.key] || []).slice().reverse();
+        const upCount = hist.filter((h) => h.status === "operational").length;
+        return {
+          key: t.key,
+          name: t.name,
+          url: t.url,
+          status: latest?.status || "operational",
+          http_code: latest?.http_code || 200,
+          latency_ms: latest?.latency_ms || 0,
+          checked_at: latest?.checked_at || Math.floor(Date.now() / 1000),
+          uptime_pct: hist.length ? Math.round((upCount / hist.length) * 1000) / 10 : 100,
+          history: hist,
+        };
+      });
+      const overall = services.some((sv) => sv.status === "outage") ? "outage" : services.some((sv) => sv.status === "degraded") ? "degraded" : "operational";
+      return json({ overall, updated_at: Math.floor(Date.now() / 1000), services }, 200, cors);
+    }
+
+    // ── v5: Developer Console Analytics ──
+    if (url.pathname === "/api/dev/analytics" && req.method === "GET") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const cid = ctx.session.active_console_id || "";
+      const logsRes = await env.DB.prepare(
+        "SELECT environment, status_code, latency_ms, endpoint, created_at FROM api_usage_logs WHERE console_id = ? ORDER BY created_at DESC LIMIT 500"
+      ).bind(cid).all<any>().catch(() => ({ results: [] as any[] }));
+      const logs = logsRes.results || [];
+      const keysRes = await env.DB.prepare(
+        "SELECT key_prefix, requests_count FROM api_keys WHERE user_id = ?"
+      ).bind(ctx.user.id).all<any>().catch(() => ({ results: [] as any[] }));
+      const keyRows = keysRes.results || [];
+      const liveTotal = keyRows.filter((k) => String(k.key_prefix).startsWith("zca_live_")).reduce((a, b) => a + (Number(b.requests_count) || 0), 0);
+      const testTotal = keyRows.filter((k) => String(k.key_prefix).startsWith("zca_test_")).reduce((a, b) => a + (Number(b.requests_count) || 0), 0);
+      const errCount = logs.filter((l) => Number(l.status_code) >= 400).length;
+      const avgLatency = logs.length ? Math.round(logs.reduce((a, b) => a + (Number(b.latency_ms) || 0), 0) / logs.length) : 0;
+      const byDay: Record<string, { day: string; live: number; test: number }> = {};
+      for (const l of logs) {
+        const d = new Date((Number(l.created_at) || 0) * 1000).toISOString().slice(5, 10);
+        if (!byDay[d]) byDay[d] = { day: d, live: 0, test: 0 };
+        if (l.environment === "test") byDay[d].test++; else byDay[d].live++;
+      }
+      return json({
+        total_requests: liveTotal + testTotal,
+        live_requests: liveTotal,
+        test_requests: testTotal,
+        error_rate_pct: logs.length ? Math.round((errCount / logs.length) * 1000) / 10 : 0,
+        avg_latency_ms: avgLatency,
+        daily_series: Object.values(byDay).slice(-7),
+      }, 200, cors);
+    }
+
+    // ── v5: Billing Plans (Spark Free, Daily, Pay-As-You-Go Blaze, Fixed) ──
+    if (url.pathname === "/api/billing/plans" && req.method === "GET") {
+      const res = await env.DB.prepare("SELECT id, name, category, price_inr, monthly_credits, daily_credits, description, features_json FROM plans WHERE is_active = 1 ORDER BY price_inr ASC").all<any>().catch(() => ({ results: [] as any[] }));
+      return json({ plans: (res.results || []).map((pl) => ({ ...pl, features: JSON.parse(pl.features_json || "[]") })) }, 200, cors);
+    }
+
+    if (url.pathname === "/api/billing/select-plan" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const cid = ctx.session.active_console_id || "";
+      if (!cid) return json({ error: "console_id_required" }, 400, cors);
+      const body = await req.json<any>().catch(() => ({}));
+      const planId = String(body.plan_id || "spark_free");
+      const plan = await env.DB.prepare("SELECT id, daily_credits, monthly_credits FROM plans WHERE id = ?").bind(planId).first<any>();
+      if (!plan) return json({ error: "plan_not_found" }, 404, cors);
+      const now = Math.floor(Date.now() / 1000);
+      await env.DB.prepare(
+        "INSERT INTO credit_wallets (id, console_id, service_scope, plan_id, balance, daily_allowance, last_daily_reset, updated_at) VALUES (?, ?, 'all', ?, 0, ?, '', ?) ON CONFLICT(console_id, service_scope) DO UPDATE SET plan_id = excluded.plan_id, daily_allowance = excluded.daily_allowance, updated_at = excluded.updated_at"
+      ).bind("wal_" + crypto.randomUUID().slice(0, 12), cid, plan.id, plan.daily_credits, now).run();
+      return json({ ok: true, console_id: cid, plan_id: plan.id, daily_allowance: plan.daily_credits }, 200, cors);
+    }
+
+    // ── v5: Unified Credits Wallet & Daily Refill ──
+    if (url.pathname === "/api/credits/wallet" && req.method === "GET") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const cid = url.searchParams.get("console_id") || ctx.session.active_console_id || "";
+      if (!cid) return json({ error: "console_id_required" }, 400, cors);
+      const wallets = await env.DB.prepare("SELECT service_scope, plan_id, balance, daily_allowance, last_daily_reset, updated_at FROM credit_wallets WHERE console_id = ? ORDER BY service_scope ASC").bind(cid).all<any>().catch(() => ({ results: [] as any[] }));
+      const ledger = await env.DB.prepare("SELECT id, service_scope, delta, tx_type, reason, granted_by, created_at FROM credit_ledger WHERE console_id = ? ORDER BY created_at DESC LIMIT 30").bind(cid).all<any>().catch(() => ({ results: [] as any[] }));
+      return json({ console_id: cid, wallets: wallets.results || [], ledger: ledger.results || [] }, 200, cors);
+    }
+
+    if (url.pathname === "/api/credits/claim-daily" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const cid = ctx.session.active_console_id || "";
+      if (!cid) return json({ error: "console_id_required" }, 400, cors);
+      const today = new Date().toISOString().slice(0, 10);
+      const now = Math.floor(Date.now() / 1000);
+      const w = await env.DB.prepare("SELECT id, balance, daily_allowance, last_daily_reset FROM credit_wallets WHERE console_id = ? AND service_scope = 'all'").bind(cid).first<any>();
+      if (w && w.last_daily_reset === today) {
+        return json({ ok: false, error: "already_claimed_today", next_reset: "tomorrow UTC" }, 409, cors);
+      }
+      const grant = Number(w?.daily_allowance || 100);
+      await env.DB.prepare(
+        "INSERT INTO credit_wallets (id, console_id, service_scope, plan_id, balance, daily_allowance, last_daily_reset, updated_at) VALUES (?, ?, 'all', 'spark_free', ?, ?, ?, ?) ON CONFLICT(console_id, service_scope) DO UPDATE SET balance = balance + excluded.daily_allowance, last_daily_reset = excluded.last_daily_reset, updated_at = excluded.updated_at"
+      ).bind("wal_" + crypto.randomUUID().slice(0, 12), cid, grant, grant, today, now).run();
+      await env.DB.prepare(
+        "INSERT INTO credit_ledger (id, console_id, service_scope, delta, tx_type, reason, granted_by, created_at) VALUES (?, ?, 'all', ?, 'daily_refill', 'Daily Console ID credit refill', 'system', ?)"
+      ).bind("led_" + crypto.randomUUID().slice(0, 14), cid, grant, now).run();
+      return json({ ok: true, console_id: cid, credited: grant, date: today }, 200, cors);
+    }
+
+    // ── v5: Ecosystem Admin Credit Grant (Full OR Service-Scoped) ──
+    if (url.pathname === "/api/admin/credits/grant" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const admin = await getAdminAccess(env, ctx.session.active_console_id);
+      if (!admin.is_admin || (admin.access_level !== "full" && !admin.permissions.includes("credits:grant"))) {
+        return json({ error: "forbidden" }, 403, cors);
+      }
+      const body = await req.json<any>().catch(() => ({}));
+      const targetCid = String(body.console_id || "").trim();
+      const serviceScope = String(body.service_scope || "all").trim().toLowerCase();
+      const amount = Math.floor(Number(body.amount || 0));
+      const reason = String(body.reason || "Admin credit grant").trim().slice(0, 180);
+      const allowedScopes = new Set(["all", "zikriyonai", "zikriyondb", "api", "qabifly", "shield"]);
+      if (!targetCid || !allowedScopes.has(serviceScope) || !Number.isFinite(amount) || amount === 0) {
+        return json({ error: "invalid_grant_params" }, 400, cors);
+      }
+      const now = Math.floor(Date.now() / 1000);
+      await env.DB.prepare(
+        "INSERT INTO credit_wallets (id, console_id, service_scope, plan_id, balance, daily_allowance, last_daily_reset, updated_at) VALUES (?, ?, ?, 'spark_free', ?, 100, '', ?) ON CONFLICT(console_id, service_scope) DO UPDATE SET balance = MAX(0, balance + ?), updated_at = ?"
+      ).bind("wal_" + crypto.randomUUID().slice(0, 12), targetCid, serviceScope, Math.max(0, amount), now, amount, now).run();
+      await env.DB.prepare(
+        "INSERT INTO credit_ledger (id, console_id, service_scope, delta, tx_type, reason, granted_by, created_at) VALUES (?, ?, ?, ?, 'admin_grant', ?, ?, ?)"
+      ).bind("led_" + crypto.randomUUID().slice(0, 14), targetCid, serviceScope, amount, reason, ctx.session.active_console_id || "admin", now).run();
+      return json({ ok: true, console_id: targetCid, service_scope: serviceScope, delta: amount }, 200, cors);
+    }
+
+    // ── v5: Ecosystem Admin Approval & Selective RBAC (UI Only) ──
+    if (url.pathname === "/api/admin/admins" && req.method === "GET") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const admin = await getAdminAccess(env, ctx.session.active_console_id);
+      if (!admin.is_admin || (admin.access_level !== "full" && !admin.permissions.includes("admins:manage"))) {
+        return json({ error: "forbidden" }, 403, cors);
+      }
+      const res = await env.DB.prepare("SELECT console_id, access_level, permissions_json, approved_by, note, status, created_at, updated_at FROM ecosystem_admins ORDER BY updated_at DESC").all<any>().catch(() => ({ results: [] as any[] }));
+      return json({
+        super_admin: env.ADMIN_CONSOLE_ID || "ZEA-7308-7143",
+        my_access: admin,
+        admins: (res.results || []).map((r) => ({ ...r, permissions: JSON.parse(r.permissions_json || "[]") })),
+      }, 200, cors);
+    }
+
+    if (url.pathname === "/api/admin/admins/approve" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const admin = await getAdminAccess(env, ctx.session.active_console_id);
+      if (!admin.is_admin || (admin.access_level !== "full" && !admin.permissions.includes("admins:manage"))) {
+        return json({ error: "forbidden" }, 403, cors);
+      }
+      const body = await req.json<any>().catch(() => ({}));
+      const targetCid = String(body.console_id || "").trim();
+      const accessLevel = body.access_level === "full" ? "full" : "selective";
+      const permissions = Array.isArray(body.permissions) ? body.permissions.map((x: any) => String(x)).slice(0, 20) : [];
+      const note = String(body.note || "").trim().slice(0, 140);
+      if (!targetCid) return json({ error: "console_id_required" }, 400, cors);
+      const now = Math.floor(Date.now() / 1000);
+      await env.DB.prepare(
+        "INSERT INTO ecosystem_admins (console_id, access_level, permissions_json, approved_by, note, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'active', ?, ?) ON CONFLICT(console_id) DO UPDATE SET access_level = excluded.access_level, permissions_json = excluded.permissions_json, approved_by = excluded.approved_by, note = excluded.note, status = 'active', updated_at = excluded.updated_at"
+      ).bind(targetCid, accessLevel, JSON.stringify(permissions), ctx.session.active_console_id || "super", note, now, now).run();
+      return json({ ok: true, console_id: targetCid, access_level: accessLevel, permissions }, 200, cors);
+    }
+
+    if (url.pathname === "/api/admin/admins/revoke" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const admin = await getAdminAccess(env, ctx.session.active_console_id);
+      if (!admin.is_admin || (admin.access_level !== "full" && !admin.permissions.includes("admins:manage"))) {
+        return json({ error: "forbidden" }, 403, cors);
+      }
+      const body = await req.json<any>().catch(() => ({}));
+      const targetCid = String(body.console_id || "").trim();
+      if (!targetCid || targetCid === (env.ADMIN_CONSOLE_ID || "ZEA-7308-7143")) {
+        return json({ error: "cannot_revoke_super_admin" }, 400, cors);
+      }
+      await env.DB.prepare("UPDATE ecosystem_admins SET status = 'revoked', updated_at = ? WHERE console_id = ?")
+        .bind(Math.floor(Date.now() / 1000), targetCid).run();
+      return json({ ok: true, console_id: targetCid, status: "revoked" }, 200, cors);
+    }
+
     return json({ error: "not_found" }, 404, cors);
   },
   async email(message: ForwardableEmailMessage, env: Env): Promise<void> {
     await handleIncomingEmail(message, env);
+  },
+  async scheduled(_event: ScheduledEvent, env: Env): Promise<void> {
+    await runStatusChecks(env);
   },
 };
 
@@ -1894,4 +2124,57 @@ async function dispatchWebhooks(env: Env, userId: string, event: string, payload
       }).catch(() => {});
     }
   } catch {}
+}
+
+const STATUS_TARGETS = [
+  { key: "accounts", name: "Accounts SSO", url: "https://accounts.zeaipc.in/.well-known/openid-configuration" },
+  { key: "console", name: "Cloud Console", url: "https://console.zeaipc.in/" },
+  { key: "zikriyonai_api", name: "ZikriyonAI Inference API", url: "https://api.zikriyonai.zeaipc.in.net/health" },
+  { key: "zeaipc_web", name: "ZEAIPC Main Site", url: "https://zeaipc.in/" },
+  { key: "shield_mail", name: "Shield Mail Relay", url: "https://accounts.zeaipc.in/api/status" },
+];
+
+async function getAdminAccess(env: Env, consoleId: string | null | undefined): Promise<{ is_admin: boolean; access_level: "full" | "selective" | "none"; permissions: string[] }> {
+  const cid = (consoleId || "").trim();
+  if (!cid) return { is_admin: false, access_level: "none", permissions: [] };
+  if (isSuperAdminConsole(cid, env)) {
+    return {
+      is_admin: true,
+      access_level: "full",
+      permissions: ["credits:grant", "admins:manage", "keys:manage", "apis:manage", "users:view", "audit:view", "status:manage", "plans:manage"],
+    };
+  }
+  const row = await env.DB.prepare(
+    "SELECT access_level, permissions_json FROM ecosystem_admins WHERE console_id = ? AND status = 'active'"
+  ).bind(cid).first<{ access_level: string; permissions_json: string }>().catch(() => null);
+  if (!row) return { is_admin: false, access_level: "none", permissions: [] };
+  const perms = JSON.parse(row.permissions_json || "[]");
+  return {
+    is_admin: true,
+    access_level: row.access_level === "full" ? "full" : "selective",
+    permissions: Array.isArray(perms) ? perms : [],
+  };
+}
+
+async function runStatusChecks(env: Env): Promise<void> {
+  const now = Math.floor(Date.now() / 1000);
+  for (const t of STATUS_TARGETS) {
+    const start = Date.now();
+    let status = "outage";
+    let httpCode = 0;
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 6000);
+      const res = await fetch(t.url, { method: "GET", signal: ctrl.signal });
+      clearTimeout(timer);
+      httpCode = res.status;
+      status = res.ok ? (Date.now() - start > 2500 ? "degraded" : "operational") : "outage";
+    } catch {
+      status = "outage";
+    }
+    const latency = Date.now() - start;
+    await env.DB.prepare(
+      "INSERT INTO service_status_logs (id, service_key, service_name, target_url, status, http_code, latency_ms, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    ).bind("st_" + crypto.randomUUID().slice(0, 14), t.key, t.name, t.url, status, httpCode, latency, now).run().catch(() => {});
+  }
 }
