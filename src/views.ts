@@ -484,13 +484,14 @@ export function renderAccountHub(
 </div>
 
 
-  <div class="sec" id="shieldInboxSec">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px">
-      <h3 style="margin:0">Shield Mail Inbox &amp; OTP Viewer</h3>
-      <button type="button" class="btn ghost sm" id="refreshShieldInboxBtn">Refresh</button>
+  <div class="sec" id="consoleRedirectCard">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+      <div>
+        <h3 style="margin:0 0 4px">Looking for Console &amp; Developer Tools?</h3>
+        <p class="small" style="margin:0">Shield Mail OTP Viewer, Safe Reply, API Keys, Webhooks, ZikriyonDB, QabiFly &amp; Billing now live in <strong>ZEAIPC Console</strong>.</p>
+      </div>
+      <a href="https://console.zeaipc.in" class="btn sm" style="text-decoration:none">Open console.zeaipc.in →</a>
     </div>
-    <p class="small" style="margin-bottom:10px">Latest incoming emails &amp; auto-detected OTP codes. Reply directly from your alias without exposing your real email.</p>
-    <div id="shieldInboxList" class="small">Loading recent messages...</div>
   </div>
 
   <div class="sec" id="totpSec">
@@ -503,19 +504,6 @@ export function renderAccountHub(
       <button type="button" class="btn sm" id="btn2faSetup">Enable 2FA</button>
       <button type="button" class="btn danger sm" id="btn2faDisable" style="display:none">Disable 2FA</button>
     </div>
-  </div>
-
-  <div class="sec" id="devKeysSec">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
-      <h3 style="margin:0">Developer API Keys &amp; Webhooks</h3>
-      <div style="display:flex;gap:6px;flex-wrap:wrap">
-        <button type="button" class="btn sm" id="btnOpenNewKey">+ New API Key</button>
-        <button type="button" class="btn ghost sm" id="btnOpenNewWh">+ Webhook</button>
-      </div>
-    </div>
-    <p class="small" style="margin-bottom:10px">Use <code>zca_live_...</code> keys with <code>/api/v1/verify-key</code> across <code>developers.zeaipc.info</code> and <code>*.api.zeaipc.in.net</code>.</p>
-    <div id="devKeysList" class="small" style="margin-bottom:12px">Loading API keys...</div>
-    <div id="devWhList" class="small">Loading webhooks...</div>
   </div>
 
 <div class="modal-bg" id="mShieldReply">
