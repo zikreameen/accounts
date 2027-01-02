@@ -183,8 +183,8 @@ export function renderSignInPage(returnTo: string): string {
     }catch(ex){err.textContent=ex.message;err.classList.add("show");}finally{btn.disabled=false;}
   });
 
-  function b64uToBuf(s){s=s.replace(/-/g,"+").replace(/_/g,"/");while(s.length%4)s+="=";var b=atob(s),a=new Uint8Array(b.length);for(var i=0;i<b.length;i++)a[i]=b.charCodeAt(i);return a.buffer;}
-  function bufToB64u(buf){var a=new Uint8Array(buf),s="";for(var i=0;i<a.length;i++)s+=String.fromCharCode(a[i]);return btoa(s).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");}
+  function b64uToBuf(s){s=s.split("-").join("+").split("_").join("/");while(s.length%4)s+="=";var b=atob(s),a=new Uint8Array(b.length);for(var i=0;i<b.length;i++)a[i]=b.charCodeAt(i);return a.buffer;}
+  function bufToB64u(buf){var a=new Uint8Array(buf),s="";for(var i=0;i<a.length;i++)s+=String.fromCharCode(a[i]);return btoa(s).split("+").join("-").split("/").join("_").replace(/=+$/,"");}
   var pkBtn=document.getElementById("passkeyBtn");
   if(pkBtn){
     pkBtn.addEventListener("click", async function(){
@@ -296,7 +296,7 @@ export function renderAccountHub(
 var _targetCid = "";
 function openPicPicker(cid){
   _targetCid = cid;
-  var mode = prompt("Profile picture for "+cid+"\n1 = Upload photo from phone/PC\n2 = Paste https:// image URL\n3 = Reset to default", "1");
+  var mode = prompt("Profile picture for "+cid+"\\n1 = Upload photo from phone/PC\\n2 = Paste https:// image URL\\n3 = Reset to default", "1");
   if (!mode) return;
   mode = mode.trim();
   if (mode === "1") {
@@ -440,8 +440,8 @@ async function deleteAlias(alias){
   if (!confirm("Delete alias " + alias + "? Future emails to it will bounce.")) return;
   try { await post("/api/shield/delete", { alias: alias }); location.reload(); } catch(e){ alert(e.message); }
 }
-function b64uToBuf(s){s=s.replace(/-/g,"+").replace(/_/g,"/");while(s.length%4)s+="=";var b=atob(s),a=new Uint8Array(b.length);for(var i=0;i<b.length;i++)a[i]=b.charCodeAt(i);return a.buffer;}
-function bufToB64u(buf){var a=new Uint8Array(buf),s="";for(var i=0;i<a.length;i++)s+=String.fromCharCode(a[i]);return btoa(s).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");}
+function b64uToBuf(s){s=s.split("-").join("+").split("_").join("/");while(s.length%4)s+="=";var b=atob(s),a=new Uint8Array(b.length);for(var i=0;i<b.length;i++)a[i]=b.charCodeAt(i);return a.buffer;}
+function bufToB64u(buf){var a=new Uint8Array(buf),s="";for(var i=0;i<a.length;i++)s+=String.fromCharCode(a[i]);return btoa(s).split("+").join("-").split("/").join("_").replace(/=+$/,"");}
 async function addPasskey(){
   if (!window.PublicKeyCredential) { alert("Passkeys are not supported in this browser."); return; }
   var label = prompt("Name this device (e.g. My Android Phone, Laptop):", "My Device");

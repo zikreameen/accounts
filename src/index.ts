@@ -571,7 +571,7 @@ export default {
       if (!ctx) return json({ error: "Unauthorized" }, 401);
       const challenge = randomToken(32);
       const challJwt = await signJwt({ typ: "pkreg", uid: ctx.user.id, c: challenge, exp: Math.floor(Date.now() / 1000) + 300 }, env.JWT_SECRET);
-      const rpId = env.RP_ID || url.hostname;
+      const rpId = url.hostname.endsWith(".zeaipc.in") ? "zeaipc.in" : url.hostname;
       return json(
         {
           challenge,
@@ -601,7 +601,7 @@ export default {
       const challenge = randomToken(32);
       const challJwt = await signJwt({ typ: "pkauth", c: challenge, exp: Math.floor(Date.now() / 1000) + 300 }, env.JWT_SECRET);
       return json(
-        { challenge, rpId: env.RP_ID || url.hostname },
+        { challenge, rpId: url.hostname.endsWith(".zeaipc.in") ? "zeaipc.in" : url.hostname },
         200,
         { "Set-Cookie": `zeaipc_pk=${encodeURIComponent(challJwt)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=300` }
       );
