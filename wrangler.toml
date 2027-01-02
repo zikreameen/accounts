@@ -19,7 +19,7 @@ database_name = "zeaipc-accounts-db"
 database_id = "7b73907a-b1fb-4250-a29b-318b68e67407"
 
 [vars]
-RESEND_API_KEY = "re_aQDSZ1s5_AMyJ8LPsWhdQzFYUgydknuxD"
+RESEND_API_KEY = "re_URoPYgDu_FN88mXacZs2yX8Nm2pQhTaDr"
 RESEND_SENDER_EMAIL = "relay@zeaipc.info"
 RESEND_SENDER_NAME = "ZEAIPC Shield Mail"
 COOKIE_DOMAIN = ".zeaipc.in"
