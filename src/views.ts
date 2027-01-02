@@ -1137,6 +1137,7 @@ export function renderAccountHub(
 export function renderConsentPage(opts: {
   appName: string; clientId: string; redirectUri: string; scope: string; state: string;
   codeChallenge: string; codeChallengeMethod: string; user: UserRow; consoles: ConsoleAccountRow[]; requireConsoleId: boolean;
+  appLogo?: string; privacyUrl?: string; termsUrl?: string; supportEmail?: string; isFirstParty?: boolean;
 }): string {
   const mkAv = (src?: string, lbl?: string) => {
     const ok = src && (/^https:\/\//.test(src) || /^data:image\/(png|jpeg|jpg|webp);base64,/.test(src));
@@ -1162,10 +1163,14 @@ export function renderConsentPage(opts: {
   return layout(
     `Continue to ${opts.appName} | ZEAIPC Accounts`,
     `<div class="card">
-  <div class="brand center">
-    <img src="/images/zeaipc.png" alt="ZEAIPC" />
-    <span><b>ZEAIPC Accounts</b><small>SINGLE SIGN-ON HUB</small></span>
-  </div>
+  ${!opts.isFirstParty && opts.appLogo
+    ? `<div class="brand center" style="flex-direction:column;gap:8px;margin-bottom:6px">
+        <img src="${esc(opts.appLogo)}" alt="${esc(opts.appName)}" style="width:52px;height:52px;border-radius:14px;object-fit:cover;border:1px solid rgba(148,163,184,.25)" referrerpolicy="no-referrer" />
+      </div>`
+    : `<div class="brand center">
+        <img src="/images/zeaipc.png" alt="ZEAIPC" />
+        <span><b>ZEAIPC Accounts</b><small>SINGLE SIGN-ON HUB</small></span>
+      </div>`}
   <h1>Continue to ${esc(opts.appName)}</h1>
   <p class="sub">Choose the ZEAIPC account you want to share with <strong>${esc(opts.appName)}</strong>.</p>
   <form method="POST" action="/oauth/consent">
@@ -1188,6 +1193,13 @@ export function renderConsentPage(opts: {
     <button type="submit" class="btn">Continue</button>
     <a class="btn ghost" href="${esc(opts.redirectUri)}?error=access_denied${opts.state ? "&state=" + encodeURIComponent(opts.state) : ""}">Cancel</a>
   </form>
+  ${(opts.privacyUrl || opts.termsUrl)
+    ? `<div style="text-align:center;margin-top:12px;font-size:11.5px;opacity:.75">${opts.privacyUrl ? `<a href="${esc(opts.privacyUrl)}" target="_blank" rel="noopener" style="color:inherit;margin:0 6px">Privacy Policy</a>` : ""}${opts.termsUrl ? `<a href="${esc(opts.termsUrl)}" target="_blank" rel="noopener" style="color:inherit;margin:0 6px">Terms</a>` : ""}</div>`
+    : ""}
+  <div style="margin-top:16px;padding-top:14px;border-top:1px solid rgba(148,163,184,.2);display:flex;align-items:center;justify-content:center;gap:8px;font-size:11.5px;opacity:.85">
+    <span>Powered by</span>
+    <img src="/images/zeaipc-banner.png" alt="ZEAIPC" style="height:16px;width:auto;display:inline-block" />
+  </div>
 </div>`
   );
 }

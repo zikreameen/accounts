@@ -703,10 +703,10 @@ export default {
       const codeChallengeMethod = url.searchParams.get("code_challenge_method") || "S256";
 
       const client = await env.DB.prepare(
-        "SELECT client_id, app_name, redirect_uris, is_first_party, require_console_id FROM oauth_clients WHERE client_id = ?"
+        "SELECT client_id, app_name, redirect_uris, is_first_party, require_console_id, owner_user_id FROM oauth_clients WHERE client_id = ?"
       )
         .bind(clientId)
-        .first<{ client_id: string; app_name: string; redirect_uris: string; is_first_party: number; require_console_id: number }>();
+        .first<{ client_id: string; app_name: string; redirect_uris: string; is_first_party: number; require_console_id: number; owner_user_id?: string | null }>();
       if (!client) return json({ error: "invalid_client" }, 400);
 
       const allowedUris = JSON.parse(client.redirect_uris) as string[];
@@ -739,9 +739,21 @@ export default {
         return Response.redirect(back.toString(), 302);
       }
 
+      let branding: any = null;
+      if (!client.is_first_party && client.owner_user_id) {
+        branding = await env.DB.prepare(
+          "SELECT app_name, logo_url, privacy_url, terms_url, support_email FROM oauth_branding WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1"
+        ).bind(client.owner_user_id).first().catch(() => null);
+      }
+
       return html(
         renderConsentPage({
-          appName: client.app_name,
+          appName: (branding && branding.app_name) || client.app_name,
+          appLogo: (branding && branding.logo_url) || "",
+          privacyUrl: (branding && branding.privacy_url) || "",
+          termsUrl: (branding && branding.terms_url) || "",
+          supportEmail: (branding && branding.support_email) || "",
+          isFirstParty: Boolean(client.is_first_party),
           clientId,
           redirectUri,
           scope,

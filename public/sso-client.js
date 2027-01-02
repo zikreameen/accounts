@@ -147,7 +147,7 @@
       ".zsw-themes{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:6px;}",
       ".zsw-thbtn{padding:6px;border-radius:8px;border:1px solid rgba(148,163,184,.28);background:transparent;color:inherit;font-size:11.5px;font-weight:600;cursor:pointer;}",
       ".zsw-out{width:100%;margin-top:8px;padding:8px 10px;border-radius:10px;border:1px solid rgba(239,68,68,.35);background:rgba(239,68,68,.08);color:#ef4444;font-weight:600;font-size:13px;cursor:pointer;}",
-      "@media(max-width:900px){.zsw-pname{display:none;}.zsw-pill{padding:3px;}}"
+      "@media(max-width:900px){.zsw-pname{display:none;}.zsw-pill{padding:3px;}}@media(max-width:640px){.zsw-menu{position:fixed!important;top:64px!important;left:50%!important;right:auto!important;transform:translateX(-50%)!important;width:calc(100vw - 24px)!important;max-width:340px!important;max-height:calc(100vh - 84px)!important;overflow-y:auto!important;}}"
     ].join("");
     document.head.appendChild(s);
   }
