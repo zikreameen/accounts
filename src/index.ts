@@ -912,6 +912,47 @@ export default {
       });
     }
 
+    // Live Brevo self-test endpoint (returns exact Brevo HTTP status & response without opening Brevo/CF logs)
+    if (url.pathname === "/api/shield/test" && (req.method === "GET" || req.method === "POST")) {
+      const sess = await getSessionCtx(req, env);
+      if (!sess) return json({ ok: false, error: "unauthorized" }, 401, cors);
+      const brevoKey = (env.BREVO_API_KEY || "").trim();
+      const senderEmail = (env.BREVO_SENDER_EMAIL || "relay@zeaipc.info").trim();
+      const senderName = (env.BREVO_SENDER_NAME || "ZEAIPC Shield Mail").trim();
+      if (!brevoKey) {
+        return json({ ok: false, error: "BREVO_API_KEY_missing", senderEmail }, 200, cors);
+      }
+      const res = await fetch("https://api.brevo.com/v3/smtp/email", {
+        method: "POST",
+        headers: {
+          "api-key": brevoKey,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          sender: { name: senderName, email: senderEmail },
+          to: [{ email: sess.user.email }],
+          subject: "[Shield Test] ZEAIPC Brevo Self-Check",
+          htmlContent: buildShieldHtmlEmail({
+            alias: "self-test@zeaipc.info",
+            fromOrig: senderEmail,
+            subject: "ZEAIPC Brevo Self-Check",
+            bodyHtml: `<p>Your ZEAIPC Shield Mail Brevo API connection is working properly.</p>`,
+          }),
+          textContent: "Your ZEAIPC Shield Mail Brevo API connection is working properly.",
+        }),
+      });
+      const raw = await res.text().catch(() => "");
+      return json({
+        ok: res.ok,
+        status: res.status,
+        senderEmail,
+        keyPrefix: brevoKey.slice(0, 8) + "...",
+        to: sess.user.email,
+        brevoResponse: raw,
+      }, 200, cors);
+    }
+
     return json({ error: "not_found" }, 404, cors);
   },
   async email(message: ForwardableEmailMessage, env: Env): Promise<void> {
@@ -1100,49 +1141,57 @@ async function handleIncomingEmail(message: ForwardableEmailMessage, env: Env): 
     return;
   }
 
-  await env.DB.prepare("UPDATE email_aliases SET forwarded_count = forwarded_count + 1 WHERE alias = ?")
-    .bind(row.alias).run();
+  const brevoKey = (env.BREVO_API_KEY || "").trim();
+  const senderEmail = (env.BREVO_SENDER_EMAIL || "relay@zeaipc.info").trim();
+  const senderName = (env.BREVO_SENDER_NAME || "ZEAIPC Shield Mail").trim();
 
-  if (env.BREVO_API_KEY) {
-    const rawText = await new Response(message.raw).text();
-    const subject = message.headers.get("subject") || "(No subject)";
-    const fromOrig = message.from || "unknown@sender";
-    const parsed = parseMimeEmail(rawText);
-    const cleanText = (parsed.text || parsed.html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() || "(Empty email body)").slice(0, 40000);
-    const bodyHtml = parsed.html
-      ? parsed.html.slice(0, 100000)
-      : `<div style="white-space:pre-wrap;">${escapeEmailHtml(cleanText)}</div>`;
+  if (brevoKey) {
+    try {
+      const rawText = await new Response(message.raw).text();
+      const subject = message.headers.get("subject") || "(No subject)";
+      const fromOrig = message.from || "unknown@sender";
+      const parsed = parseMimeEmail(rawText);
+      const cleanText = (parsed.text || parsed.html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() || "(Empty email body)").slice(0, 40000);
+      const bodyHtml = parsed.html
+        ? parsed.html.slice(0, 100000)
+        : `<div style="white-space:pre-wrap;">${escapeEmailHtml(cleanText)}</div>`;
 
-    const brevoRes = await fetch("https://api.brevo.com/v3/smtp/email", {
-      method: "POST",
-      headers: {
-        "api-key": env.BREVO_API_KEY,
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: JSON.stringify({
-        sender: {
-          name: env.BREVO_SENDER_NAME || "ZEAIPC Shield Mail",
-          email: env.BREVO_SENDER_EMAIL || "relay@zeaipc.info",
+      const res = await fetch("https://api.brevo.com/v3/smtp/email", {
+        method: "POST",
+        headers: {
+          "api-key": brevoKey,
+          "Content-Type": "application/json",
+          Accept: "application/json",
         },
-        to: [{ email: row.owner_email }],
-        subject: `[Shield: ${row.alias}] ${subject}`,
-        htmlContent: buildShieldHtmlEmail({
-          alias: row.alias,
-          fromOrig,
-          subject,
-          bodyHtml,
+        body: JSON.stringify({
+          sender: { name: senderName, email: senderEmail },
+          to: [{ email: row.owner_email }],
+          subject: `[Shield: ${row.alias}] ${subject}`,
+          htmlContent: buildShieldHtmlEmail({
+            alias: row.alias,
+            fromOrig,
+            subject,
+            bodyHtml,
+          }),
+          textContent: `Forwarded privately by ZEAIPC Shield Mail\nFrom: ${fromOrig}\nAlias: ${row.alias}\n\n---\n${cleanText}`,
         }),
-        textContent: `Forwarded privately by ZEAIPC Shield Mail\nFrom: ${fromOrig}\nAlias: ${row.alias}\n\n---\n${cleanText}`,
-      }),
-    });
-    if (!brevoRes.ok) {
-      const errBody = await brevoRes.text().catch(() => "");
-      console.error(`[Shield Mail] Brevo send failed (${brevoRes.status}): ${errBody}`);
+      });
+
+      if (res.ok) {
+        await env.DB.prepare("UPDATE email_aliases SET forwarded_count = forwarded_count + 1 WHERE alias = ?")
+          .bind(row.alias).run();
+        return;
+      }
+
+      const errText = await res.text().catch(() => "");
+      console.error("Brevo Shield Mail failed:", res.status, errText);
+    } catch (err) {
+      console.error("Brevo Shield Mail exception:", err);
     }
-    return;
   }
 
-  // Fallback: Cloudflare native forwarding (works when destination email is verified in Cloudflare Email Routing)
+  // Safe fallback: Cloudflare native forwarding (ensures OTP emails are not silently dropped if Brevo fails)
   await message.forward(row.owner_email);
+  await env.DB.prepare("UPDATE email_aliases SET forwarded_count = forwarded_count + 1 WHERE alias = ?")
+    .bind(row.alias).run();
 }
