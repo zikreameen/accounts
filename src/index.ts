@@ -104,13 +104,45 @@ function clearCookie(env: Env): string {
 
 async function getSessionCtx(req: Request, env: Env) {
   const sid = getCookie(req, COOKIE_NAME);
-  if (!sid) return null;
   const now = Math.floor(Date.now() / 1000);
-  const sess = await env.DB.prepare(
-    "SELECT id, user_id, active_console_id, expires_at FROM sessions WHERE id = ? AND expires_at > ?"
-  )
-    .bind(sid, now)
-    .first<{ id: string; user_id: string; active_console_id: string | null; expires_at: number }>();
+  type SessRow = { id: string; user_id: string; active_console_id: string | null; expires_at: number };
+  let sess: SessRow | null = null;
+
+  if (sid) {
+    sess = await env.DB.prepare(
+      "SELECT id, user_id, active_console_id, expires_at FROM sessions WHERE id = ? AND expires_at > ?"
+    )
+      .bind(sid, now)
+      .first<SessRow>();
+  }
+
+  // Native apps: "Authorization: Bearer <access_token>" (ZEAIPC JWT, typ access/id) — cookie ke bina bhi chalega.
+  if (!sess) {
+    const auth = req.headers.get("Authorization") || "";
+    const tok = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    if (!tok) return null;
+    const payload = await verifyJwt(tok, env.JWT_SECRET);
+    if (!payload || typeof payload.sub !== "string" || !payload.sub) return null;
+    const typ = String(payload.typ || "");
+    if (typ !== "access" && typ !== "id") return null;
+    const uid = payload.sub;
+    const row = await env.DB.prepare(
+      "SELECT id, user_id, active_console_id, expires_at FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 1"
+    )
+      .bind(uid, now)
+      .first<SessRow>();
+    if (row) {
+      sess = row;
+    } else {
+      sess = {
+        id: "bearer:" + uid,
+        user_id: uid,
+        active_console_id: typeof payload.console_id === "string" && payload.console_id ? payload.console_id : null,
+        expires_at: typeof payload.exp === "number" ? payload.exp : now + 3600,
+      };
+    }
+  }
+
   if (!sess) return null;
 
   const user = await env.DB.prepare(
@@ -450,6 +482,121 @@ export default {
           "Set-Cookie": sessionCookie(env, sid, maxAge),
         },
       });
+    }
+
+    // 8b. Native Android Zero-Chrome Google Sign-In — POST { id_token }
+    if (url.pathname === "/api/auth/google/mobile" && req.method === "POST") {
+      const body = (await req.json().catch(() => ({}))) as { id_token?: string };
+      const idToken = (body.id_token || "").trim();
+      if (!idToken) return json({ error: "id_token required" }, 400, cors);
+
+      // Google tokeninfo se id_token verify karo
+      let info: any = null;
+      try {
+        const res = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`);
+        if (res.ok) info = await res.json();
+      } catch {
+        info = null;
+      }
+      if (!info || !info.sub || !info.email) {
+        return json({ error: "Invalid Google id_token" }, 401, cors);
+      }
+      if (String(info.aud || "") !== String(env.GOOGLE_CLIENT_ID || "")) {
+        return json({ error: "Google token audience mismatch" }, 401, cors);
+      }
+      if (String(info.email_verified) === "false") {
+        return json({ error: "Google email not verified" }, 401, cors);
+      }
+
+      const email = String(info.email).toLowerCase();
+      const now = Math.floor(Date.now() / 1000);
+      const gsub = String(info.sub);
+
+      let user = await env.DB.prepare("SELECT id FROM users WHERE email = ? OR google_sub = ?")
+        .bind(email, gsub)
+        .first<{ id: string }>();
+
+      let userId: string;
+      let createdConsoleId: string | null = null;
+      if (!user) {
+        userId = "usr_" + randomToken(12);
+        await env.DB.prepare(
+          "INSERT INTO users (id, email, name, google_sub, picture, email_verified, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+          .bind(userId, email, info.name || email, gsub, info.picture || "", 1, now, now)
+          .run();
+        // Naye Google account ke liye turant ek unique ZEA-XXXX-XXXX Console ID
+        createdConsoleId = await createConsoleIdForUser(env, userId, "Personal");
+      } else {
+        userId = user.id;
+        await env.DB.prepare(
+          "UPDATE users SET google_sub = ?, picture = COALESCE(NULLIF(?, ''), picture), email_verified = 1, updated_at = ? WHERE id = ?"
+        )
+          .bind(gsub, info.picture || "", now, userId)
+          .run();
+      }
+
+      const firstConsole = await env.DB.prepare(
+        "SELECT console_id FROM console_accounts WHERE user_id = ? AND status = 'active' ORDER BY created_at ASC LIMIT 1"
+      )
+        .bind(userId)
+        .first<{ console_id: string }>();
+      const activeCid = firstConsole?.console_id ?? createdConsoleId ?? null;
+
+      // D1 session + .zeaipc.in cookie
+      const { sid, maxAge } = await createSession(env, req, userId, activeCid);
+
+      const uRow = await env.DB.prepare(
+        "SELECT id, email, name, picture, email_verified, (CASE WHEN password_hash IS NOT NULL AND password_hash != '' THEN 1 ELSE 0 END) AS has_password FROM users WHERE id = ?"
+      )
+        .bind(userId)
+        .first<UserRow>();
+      const adminInfo = await getAdminAccess(env, activeCid);
+      const exp = now + 3600;
+      const claims = {
+        iss: env.ISSUER,
+        aud: "zeaipc-mobile",
+        sub: userId,
+        email,
+        name: uRow?.name ?? (info.name || email),
+        picture: uRow?.picture ?? (info.picture || ""),
+        email_verified: true,
+        console_id: activeCid,
+        is_admin: adminInfo.is_admin,
+        role: adminInfo.is_admin ? "ADMIN" : "USER",
+        admin_access_level: adminInfo.access_level,
+        admin_permissions: adminInfo.permissions,
+        iat: now,
+        exp,
+      };
+      const accessToken = await signJwt({ ...claims, typ: "access" }, env.JWT_SECRET);
+
+      return json(
+        {
+          ok: true,
+          access_token: accessToken,
+          expires_in: 3600,
+          user: {
+            sub: userId,
+            email,
+            name: uRow?.name ?? (info.name || email),
+            picture: uRow?.picture ?? (info.picture || ""),
+            email_verified: true,
+            console_id: activeCid,
+            is_admin: adminInfo.is_admin,
+            role: adminInfo.is_admin ? "ADMIN" : "USER",
+            admin_access_level: adminInfo.access_level,
+            admin_permissions: adminInfo.permissions,
+          },
+          console_id: activeCid,
+          is_admin: adminInfo.is_admin,
+          role: adminInfo.is_admin ? "ADMIN" : "USER",
+          admin_access_level: adminInfo.access_level,
+          admin_permissions: adminInfo.permissions,
+        },
+        200,
+        { ...cors, "Set-Cookie": sessionCookie(env, sid, maxAge) }
+      );
     }
 
     // 9. Multi-Account Console ID APIs
