@@ -483,6 +483,154 @@ export function renderAccountHub(
   </div>
 </div>
 
+
+  <div class="sec" id="shieldInboxSec">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+      <h3 style="margin:0">Shield Mail Inbox &amp; OTP Viewer</h3>
+      <button type="button" class="btn ghost sm" id="refreshShieldInboxBtn">Refresh</button>
+    </div>
+    <p class="small" style="margin-bottom:10px">Latest incoming emails &amp; auto-detected OTP codes. Reply directly from your alias without exposing your real email.</p>
+    <div id="shieldInboxList" class="small">Loading recent messages...</div>
+  </div>
+
+  <div class="sec" id="totpSec">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+      <h3 style="margin:0">Two-Factor Authentication (2FA)</h3>
+      <span id="totpBadge" class="small">Checking...</span>
+    </div>
+    <p class="small" style="margin-bottom:10px">Protect your ZEAIPC account with Google Authenticator / Authy TOTP codes and 8 backup recovery codes.</p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button type="button" class="btn sm" id="btn2faSetup">Enable 2FA</button>
+      <button type="button" class="btn danger sm" id="btn2faDisable" style="display:none">Disable 2FA</button>
+    </div>
+  </div>
+
+  <div class="sec" id="devKeysSec">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+      <h3 style="margin:0">Developer API Keys &amp; Webhooks</h3>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button type="button" class="btn sm" id="btnOpenNewKey">+ New API Key</button>
+        <button type="button" class="btn ghost sm" id="btnOpenNewWh">+ Webhook</button>
+      </div>
+    </div>
+    <p class="small" style="margin-bottom:10px">Use <code>zca_live_...</code> keys with <code>/api/v1/verify-key</code> across <code>developers.zeaipc.info</code> and <code>*.api.zeaipc.in.net</code>.</p>
+    <div id="devKeysList" class="small" style="margin-bottom:12px">Loading API keys...</div>
+    <div id="devWhList" class="small">Loading webhooks...</div>
+  </div>
+
+<div class="modal-bg" id="mShieldReply">
+  <div class="modal-box">
+    <div class="modal-head"><h3>Safe Reply from Shield Alias</h3><button type="button" class="modal-x" data-close>×</button></div>
+    <form id="fShieldReply">
+      <input type="hidden" id="srAlias">
+      <label class="small">From Alias</label>
+      <input id="srAliasDisp" readonly style="margin-bottom:8px;opacity:.8">
+      <label class="small">To</label>
+      <input id="srTo" type="email" required style="margin-bottom:8px">
+      <label class="small">Subject</label>
+      <input id="srSubj" required style="margin-bottom:8px">
+      <label class="small">Message</label>
+      <textarea id="srText" rows="4" required style="width:100%;margin-bottom:10px;border-radius:10px;padding:10px;border:1px solid rgba(148,163,184,.35);background:transparent;color:inherit"></textarea>
+      <div class="modal-acts">
+        <button type="button" class="btn ghost sm" data-close>Cancel</button>
+        <button type="submit" class="btn sm">Send Safely</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-bg" id="m2faSetup">
+  <div class="modal-box">
+    <div class="modal-head"><h3>Set Up Authenticator (2FA)</h3><button type="button" class="modal-x" data-close>×</button></div>
+    <div style="text-align:center;margin-bottom:10px">
+      <img id="totpQrImg" alt="2FA QR Code" style="width:180px;height:180px;border-radius:12px;background:#fff;padding:6px">
+    </div>
+    <p class="small" style="margin-bottom:6px">Scan with Google Authenticator / Authy, or copy this secret key:</p>
+    <div style="display:flex;gap:6px;margin-bottom:12px">
+      <input id="totpSecretField" readonly style="font-family:monospace;font-size:12px">
+      <button type="button" class="btn ghost sm" id="copyTotpSecretBtn">Copy</button>
+    </div>
+    <form id="f2faEnable">
+      <label class="small">Enter 6-digit code from your app</label>
+      <input id="totpVerifyCode" inputmode="numeric" maxlength="6" placeholder="123456" required style="margin-bottom:10px">
+      <div class="modal-acts">
+        <button type="button" class="btn ghost sm" data-close>Cancel</button>
+        <button type="submit" class="btn sm">Verify &amp; Enable</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-bg" id="m2faRec">
+  <div class="modal-box">
+    <div class="modal-head"><h3>Save Your Recovery Codes</h3><button type="button" class="modal-x" data-close>×</button></div>
+    <p class="small" style="margin-bottom:8px">Save these 8 one-time codes safely. They won't be shown again.</p>
+    <pre id="totpRecBox" style="background:rgba(15,23,42,.35);padding:12px;border-radius:10px;font-size:13px;line-height:1.7;overflow-x:auto;margin-bottom:10px"></pre>
+    <div class="modal-acts">
+      <button type="button" class="btn ghost sm" id="copyRecCodesBtn">Copy All</button>
+      <button type="button" class="btn sm" data-close>Done</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg" id="m2faDis">
+  <div class="modal-box">
+    <div class="modal-head"><h3>Disable 2FA</h3><button type="button" class="modal-x" data-close>×</button></div>
+    <form id="f2faDisable">
+      <label class="small">Enter 6-digit TOTP code or recovery code</label>
+      <input id="totpDisCode" required placeholder="123456 or XXXXX-XXXXX" style="margin-bottom:10px">
+      <div class="modal-acts">
+        <button type="button" class="btn ghost sm" data-close>Cancel</button>
+        <button type="submit" class="btn danger-solid sm">Disable 2FA</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-bg" id="mNewKey">
+  <div class="modal-box">
+    <div class="modal-head"><h3>Create API Key</h3><button type="button" class="modal-x" data-close>×</button></div>
+    <form id="fNewKey">
+      <label class="small">Key Name</label>
+      <input id="nkName" required placeholder="ZikriyonDB Production" style="margin-bottom:8px">
+      <label class="small">Scopes (comma separated)</label>
+      <input id="nkScopes" value="profile:read,console:read" style="margin-bottom:10px">
+      <div class="modal-acts">
+        <button type="button" class="btn ghost sm" data-close>Cancel</button>
+        <button type="submit" class="btn sm">Generate Key</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-bg" id="mShowKey">
+  <div class="modal-box">
+    <div class="modal-head"><h3>Copy Your New API Key</h3><button type="button" class="modal-x" data-close>×</button></div>
+    <p class="small" style="margin-bottom:8px">Store this securely — for security, the full key is shown only once.</p>
+    <input id="skValue" readonly style="font-family:monospace;font-size:12px;margin-bottom:10px">
+    <div class="modal-acts">
+      <button type="button" class="btn ghost sm" id="copySkBtn">Copy Key</button>
+      <button type="button" class="btn sm" data-close>Done</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg" id="mNewWh">
+  <div class="modal-box">
+    <div class="modal-head"><h3>Add Webhook</h3><button type="button" class="modal-x" data-close>×</button></div>
+    <form id="fNewWh">
+      <label class="small">HTTPS Endpoint URL</label>
+      <input id="nwUrl" type="url" required placeholder="https://myapp.com/webhooks/zeaipc" style="margin-bottom:8px">
+      <label class="small">Events (comma separated)</label>
+      <input id="nwEvents" value="shield.email_received" style="margin-bottom:10px">
+      <div class="modal-acts">
+        <button type="button" class="btn ghost sm" data-close>Cancel</button>
+        <button type="submit" class="btn sm">Save Webhook</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <div class="modal-bg" id="mConfirm">
   <div class="modal-box">
     <div class="modal-head"><h3 id="confTitle">Confirm Action</h3><button type="button" class="modal-x" data-close>×</button></div>
@@ -753,6 +901,246 @@ export function renderAccountHub(
       });
     });
   }
+
+  // === v4 UI: Shield Mail OTP Viewer + Safe Reply ===
+  function escHtml(s){
+    return String(s||"").replace(/[&<>"']/g, function(c){
+      return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c];
+    });
+  }
+  async function loadShieldInbox(){
+    var box = document.getElementById("shieldInboxList");
+    if (!box) return;
+    try {
+      var r = await fetch("/api/shield/messages");
+      if (!r.ok) { box.textContent = "Run D1 migration 0005 to enable OTP viewer."; return; }
+      var d = await r.json();
+      var list = d.messages || [];
+      if (!list.length) { box.textContent = "No Shield Mail messages received yet."; return; }
+      box.innerHTML = list.map(function(m){
+        var otpBtn = m.otp_code
+          ? '<button type="button" class="btn sm" data-copy-otp="' + escHtml(m.otp_code) + '">Copy OTP ' + escHtml(m.otp_code) + '</button>'
+          : "";
+        return '<div class="row" style="align-items:flex-start;flex-direction:column;gap:6px;padding:10px 0;border-bottom:1px solid rgba(148,163,184,.18)">' +
+          '<div style="width:100%;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
+            '<strong>' + escHtml(m.subject) + '</strong>' +
+            '<span class="small">' + escHtml(m.alias) + '</span>' +
+          '</div>' +
+          '<div class="small">From: ' + escHtml(m.from_addr) + '</div>' +
+          '<div class="small" style="opacity:.85">' + escHtml(m.snippet) + '</div>' +
+          '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+            otpBtn +
+            '<button type="button" class="btn ghost sm" data-reply-alias="' + escHtml(m.alias) + '" data-reply-to="' + escHtml(m.from_addr) + '" data-reply-subj="Re: ' + escHtml(m.subject) + '">Safe Reply</button>' +
+            '<button type="button" class="btn danger sm" data-del-smsg="' + escHtml(m.id) + '">Delete</button>' +
+          '</div>' +
+        '</div>';
+      }).join("");
+
+      box.querySelectorAll("[data-copy-otp]").forEach(function(b){
+        b.addEventListener("click", function(){
+          navigator.clipboard.writeText(b.getAttribute("data-copy-otp") || "");
+          zToast("OTP copied!", "ok");
+        });
+      });
+      box.querySelectorAll("[data-reply-alias]").forEach(function(b){
+        b.addEventListener("click", function(){
+          var a = b.getAttribute("data-reply-alias") || "";
+          document.getElementById("srAlias").value = a;
+          document.getElementById("srAliasDisp").value = a;
+          document.getElementById("srTo").value = b.getAttribute("data-reply-to") || "";
+          document.getElementById("srSubj").value = b.getAttribute("data-reply-subj") || "";
+          document.getElementById("srText").value = "";
+          openModal("mShieldReply");
+        });
+      });
+      box.querySelectorAll("[data-del-smsg]").forEach(function(b){
+        b.addEventListener("click", async function(){
+          await fetch("/api/shield/messages/" + encodeURIComponent(b.getAttribute("data-del-smsg")), { method:"DELETE" });
+          loadShieldInbox();
+        });
+      });
+    } catch(e){ box.textContent = "Could not load messages."; }
+  }
+  var rsiBtn = document.getElementById("refreshShieldInboxBtn");
+  if (rsiBtn) rsiBtn.addEventListener("click", loadShieldInbox);
+  var fSR = document.getElementById("fShieldReply");
+  if (fSR) fSR.addEventListener("submit", async function(e){
+    e.preventDefault();
+    try {
+      await post("/api/shield/reply", {
+        alias: document.getElementById("srAlias").value,
+        to: document.getElementById("srTo").value,
+        subject: document.getElementById("srSubj").value,
+        text: document.getElementById("srText").value
+      });
+      closeAllModals();
+      zToast("Reply sent from Shield alias!", "ok");
+    } catch(ex){ zToast(ex.message, "err"); }
+  });
+
+  // === v4 UI: 2FA TOTP ===
+  async function load2faStatus(){
+    var badge = document.getElementById("totpBadge");
+    var enBtn = document.getElementById("btn2faSetup");
+    var disBtn = document.getElementById("btn2faDisable");
+    if (!badge) return;
+    try {
+      var r = await fetch("/api/2fa/status");
+      if (!r.ok) { badge.textContent = "Migration 0005 needed"; return; }
+      var d = await r.json();
+      if (d.enabled) {
+        badge.textContent = "Enabled (" + (d.remainingRecoveryCodes || 0) + " backup codes)";
+        enBtn.style.display = "none";
+        disBtn.style.display = "inline-flex";
+      } else {
+        badge.textContent = "Off";
+        enBtn.style.display = "inline-flex";
+        disBtn.style.display = "none";
+      }
+    } catch(e){ badge.textContent = "Unavailable"; }
+  }
+  var b2s = document.getElementById("btn2faSetup");
+  if (b2s) b2s.addEventListener("click", async function(){
+    try {
+      var d = await post("/api/2fa/setup", {});
+      document.getElementById("totpQrImg").src = d.qrUrl;
+      document.getElementById("totpSecretField").value = d.secret;
+      document.getElementById("totpVerifyCode").value = "";
+      openModal("m2faSetup");
+    } catch(ex){ zToast(ex.message, "err"); }
+  });
+  var cts = document.getElementById("copyTotpSecretBtn");
+  if (cts) cts.addEventListener("click", function(){
+    navigator.clipboard.writeText(document.getElementById("totpSecretField").value || "");
+    zToast("Secret copied!", "ok");
+  });
+  var f2e = document.getElementById("f2faEnable");
+  if (f2e) f2e.addEventListener("submit", async function(e){
+    e.preventDefault();
+    try {
+      var d = await post("/api/2fa/enable", { code: document.getElementById("totpVerifyCode").value });
+      closeAllModals();
+      document.getElementById("totpRecBox").textContent = (d.recoveryCodes || []).join("\n");
+      openModal("m2faRec");
+      load2faStatus();
+      zToast("2FA enabled!", "ok");
+    } catch(ex){ zToast(ex.message, "err"); }
+  });
+  var crc = document.getElementById("copyRecCodesBtn");
+  if (crc) crc.addEventListener("click", function(){
+    navigator.clipboard.writeText(document.getElementById("totpRecBox").textContent || "");
+    zToast("Recovery codes copied!", "ok");
+  });
+  var b2d = document.getElementById("btn2faDisable");
+  if (b2d) b2d.addEventListener("click", function(){
+    document.getElementById("totpDisCode").value = "";
+    openModal("m2faDis");
+  });
+  var f2d = document.getElementById("f2faDisable");
+  if (f2d) f2d.addEventListener("submit", async function(e){
+    e.preventDefault();
+    try {
+      await post("/api/2fa/disable", { code: document.getElementById("totpDisCode").value });
+      closeAllModals();
+      load2faStatus();
+      zToast("2FA disabled.", "ok");
+    } catch(ex){ zToast(ex.message, "err"); }
+  });
+
+  // === v4 UI: Developer API Keys & Webhooks ===
+  async function loadDevKeys(){
+    var box = document.getElementById("devKeysList");
+    if (!box) return;
+    try {
+      var r = await fetch("/api/dev/keys");
+      if (!r.ok) { box.textContent = "Run D1 migration 0005 to enable API keys."; return; }
+      var d = await r.json();
+      var list = d.keys || [];
+      if (!list.length) { box.textContent = "No API keys created yet."; return; }
+      box.innerHTML = list.map(function(k){
+        return '<div class="row" style="justify-content:space-between;gap:8px;padding:6px 0">' +
+          '<div><strong>' + escHtml(k.name) + '</strong> <code style="font-size:11px">' + escHtml(k.key_prefix) + '</code><div class="small">' + escHtml(k.scopes) + ' · ' + (k.requests_count||0) + ' reqs</div></div>' +
+          '<button type="button" class="btn danger sm" data-del-key="' + escHtml(k.id) + '">Revoke</button>' +
+        '</div>';
+      }).join("");
+      box.querySelectorAll("[data-del-key]").forEach(function(b){
+        b.addEventListener("click", function(){
+          var id = b.getAttribute("data-del-key");
+          askConfirm("Revoke API Key?", "Apps using this key will immediately stop working.", "Revoke", async function(){
+            await fetch("/api/dev/keys/" + encodeURIComponent(id), { method:"DELETE" });
+            loadDevKeys();
+            zToast("API key revoked.", "ok");
+          });
+        });
+      });
+    } catch(e){ box.textContent = "Could not load API keys."; }
+  }
+  async function loadWebhooks(){
+    var box = document.getElementById("devWhList");
+    if (!box) return;
+    try {
+      var r = await fetch("/api/dev/webhooks");
+      if (!r.ok) return;
+      var d = await r.json();
+      var list = d.webhooks || [];
+      if (!list.length) { box.textContent = "No webhooks configured."; return; }
+      box.innerHTML = list.map(function(w){
+        return '<div class="row" style="justify-content:space-between;gap:8px;padding:6px 0">' +
+          '<div><strong style="word-break:break-all">' + escHtml(w.url) + '</strong><div class="small">' + escHtml(w.events) + '</div></div>' +
+          '<button type="button" class="btn danger sm" data-del-wh="' + escHtml(w.id) + '">Delete</button>' +
+        '</div>';
+      }).join("");
+      box.querySelectorAll("[data-del-wh]").forEach(function(b){
+        b.addEventListener("click", async function(){
+          await fetch("/api/dev/webhooks/" + encodeURIComponent(b.getAttribute("data-del-wh")), { method:"DELETE" });
+          loadWebhooks();
+        });
+      });
+    } catch(e){}
+  }
+  var bnk = document.getElementById("btnOpenNewKey");
+  if (bnk) bnk.addEventListener("click", function(){ openModal("mNewKey"); });
+  var fnk = document.getElementById("fNewKey");
+  if (fnk) fnk.addEventListener("submit", async function(e){
+    e.preventDefault();
+    try {
+      var d = await post("/api/dev/keys", {
+        name: document.getElementById("nkName").value,
+        scopes: document.getElementById("nkScopes").value
+      });
+      closeAllModals();
+      document.getElementById("skValue").value = d.api_key || "";
+      openModal("mShowKey");
+      loadDevKeys();
+      e.target.reset();
+    } catch(ex){ zToast(ex.message, "err"); }
+  });
+  var csk = document.getElementById("copySkBtn");
+  if (csk) csk.addEventListener("click", function(){
+    navigator.clipboard.writeText(document.getElementById("skValue").value || "");
+    zToast("API key copied!", "ok");
+  });
+  var bnw = document.getElementById("btnOpenNewWh");
+  if (bnw) bnw.addEventListener("click", function(){ openModal("mNewWh"); });
+  var fnw = document.getElementById("fNewWh");
+  if (fnw) fnw.addEventListener("submit", async function(e){
+    e.preventDefault();
+    try {
+      await post("/api/dev/webhooks", {
+        url: document.getElementById("nwUrl").value,
+        events: document.getElementById("nwEvents").value
+      });
+      closeAllModals();
+      loadWebhooks();
+      zToast("Webhook added!", "ok");
+      e.target.reset();
+    } catch(ex){ zToast(ex.message, "err"); }
+  });
+
+  loadShieldInbox();
+  load2faStatus();
+  loadDevKeys();
+  loadWebhooks();
 })();
 </script>`
   );

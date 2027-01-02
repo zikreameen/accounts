@@ -917,9 +917,8 @@ export default {
 
     // Live Shield Mail provider self-test endpoint (Resend primary, Brevo fallback)
     if (url.pathname === "/api/shield/test" && (req.method === "GET" || req.method === "POST")) {
-      const sess = await getSessionCtx(req, env);
-      if (!sess) return json({ ok: false, error: "unauthorized" }, 401, cors);
-
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ ok: false, error: "unauthorized" }, 401, cors);
       const resendKey = (env.RESEND_API_KEY || "").trim();
       const brevoKey = (env.BREVO_API_KEY || "").trim();
       const senderEmail = (env.RESEND_SENDER_EMAIL || env.BREVO_SENDER_EMAIL || "relay@zeaipc.info").trim();
@@ -935,63 +934,260 @@ export default {
       if (resendKey) {
         const res = await fetch("https://api.resend.com/emails", {
           method: "POST",
-          headers: {
-            Authorization: `Bearer ${resendKey}`,
-            "Content-Type": "application/json",
-          },
+          headers: { Authorization: `Bearer ${resendKey}`, "Content-Type": "application/json" },
           body: JSON.stringify({
             from: `${senderName} <${senderEmail}>`,
-            to: [sess.user.email],
+            to: [ctx.user.email],
             subject: "[Shield Test] ZEAIPC Resend Self-Check",
             html: htmlContent,
             text: textContent,
           }),
         });
         const raw = await res.text().catch(() => "");
-        return json({
-          provider: "resend",
-          ok: res.ok,
-          status: res.status,
-          senderEmail,
-          keyPrefix: resendKey.slice(0, 6) + "...",
-          to: sess.user.email,
-          response: raw,
-        }, 200, cors);
+        return json({ provider: "resend", ok: res.ok, status: res.status, senderEmail, keyPrefix: resendKey.slice(0, 6) + "...", to: ctx.user.email, response: raw }, 200, cors);
       }
-
       if (brevoKey) {
         const res = await fetch("https://api.brevo.com/v3/smtp/email", {
           method: "POST",
-          headers: {
-            "api-key": brevoKey,
-            "Content-Type": "application/json",
-            Accept: "application/json",
-          },
+          headers: { "api-key": brevoKey, "Content-Type": "application/json", Accept: "application/json" },
           body: JSON.stringify({
             sender: { name: senderName, email: senderEmail },
-            to: [{ email: sess.user.email }],
+            to: [{ email: ctx.user.email }],
             subject: "[Shield Test] ZEAIPC Brevo Self-Check",
             htmlContent,
             textContent,
           }),
         });
         const raw = await res.text().catch(() => "");
-        return json({
-          provider: "brevo",
-          ok: res.ok,
-          status: res.status,
-          senderEmail,
-          keyPrefix: brevoKey.slice(0, 8) + "...",
-          to: sess.user.email,
-          response: raw,
-        }, 200, cors);
+        return json({ provider: "brevo", ok: res.ok, status: res.status, senderEmail, keyPrefix: brevoKey.slice(0, 8) + "...", to: ctx.user.email, response: raw }, 200, cors);
       }
+      return json({ ok: false, error: "NO_EMAIL_API_KEY_SET" }, 200, cors);
+    }
 
-      return json({
-        ok: false,
-        error: "NO_EMAIL_API_KEY_SET",
-        hint: "Set RESEND_API_KEY (recommended) in Cloudflare Worker Secrets.",
-      }, 200, cors);
+    // === v4 Feature 1: Shield Mail In-App OTP Viewer + Safe Reply Proxy ===
+    if (url.pathname === "/api/shield/messages" && req.method === "GET") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const res = await env.DB.prepare(
+        "SELECT id, alias, from_addr, subject, snippet, otp_code, created_at FROM shield_messages WHERE user_id = ? ORDER BY created_at DESC LIMIT 20"
+      ).bind(ctx.user.id).all();
+      return json({ messages: res.results || [] }, 200, cors);
+    }
+
+    if (url.pathname.startsWith("/api/shield/messages/") && req.method === "DELETE") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const id = decodeURIComponent(url.pathname.split("/").pop() || "");
+      await env.DB.prepare("DELETE FROM shield_messages WHERE id = ? AND user_id = ?").bind(id, ctx.user.id).run();
+      return json({ ok: true }, 200, cors);
+    }
+
+    if (url.pathname === "/api/shield/reply" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const body = await req.json<any>().catch(() => ({}));
+      const alias = String(body.alias || "").trim().toLowerCase();
+      const to = String(body.to || "").trim();
+      const subject = String(body.subject || "Re: Shield Mail").trim().slice(0, 200);
+      const text = String(body.text || "").trim().slice(0, 8000);
+      if (!alias || !to || !to.includes("@") || !text) {
+        return json({ error: "alias, valid recipient email, and message text are required" }, 400, cors);
+      }
+      const owned = await env.DB.prepare(
+        "SELECT alias, status FROM email_aliases WHERE LOWER(alias) = ? AND user_id = ?"
+      ).bind(alias, ctx.user.id).first<{ alias: string; status: string }>();
+      if (!owned || owned.status !== "active") {
+        return json({ error: "Active Shield Mail alias not found" }, 403, cors);
+      }
+      const resendKey = (env.RESEND_API_KEY || "").trim();
+      if (!resendKey) {
+        return json({ error: "RESEND_API_KEY is not configured for Safe Reply" }, 400, cors);
+      }
+      const res = await fetch("https://api.resend.com/emails", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${resendKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          from: `ZEAIPC Shield <${owned.alias}>`,
+          to: [to],
+          subject,
+          text,
+          html: `<div style="font-family:-apple-system,Segoe UI,Roboto,sans-serif;font-size:14px;line-height:1.6;color:#111827;white-space:pre-wrap;">${escapeEmailHtml(text)}</div>`,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.text().catch(() => "");
+        return json({ error: "Reply failed", status: res.status, details: err }, 502, cors);
+      }
+      return json({ ok: true, from: owned.alias, to }, 200, cors);
+    }
+
+    // === v4 Feature 2: ZEAIPC 2FA (TOTP RFC 6238 + Recovery Codes) ===
+    if (url.pathname === "/api/2fa/status" && req.method === "GET") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const row = await env.DB.prepare(
+        "SELECT enabled, recovery_hashes FROM user_totp WHERE user_id = ?"
+      ).bind(ctx.user.id).first<{ enabled: number; recovery_hashes: string }>();
+      let remaining = 0;
+      try { remaining = JSON.parse(row?.recovery_hashes || "[]").length; } catch {}
+      return json({ enabled: !!(row && row.enabled === 1), remainingRecoveryCodes: remaining }, 200, cors);
+    }
+
+    if (url.pathname === "/api/2fa/setup" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const secretBytes = new Uint8Array(20);
+      crypto.getRandomValues(secretBytes);
+      const secretB32 = base32Encode(secretBytes);
+      const now = Math.floor(Date.now() / 1000);
+      await env.DB.prepare(
+        "INSERT INTO user_totp (user_id, secret_b32, enabled, recovery_hashes, created_at, updated_at) VALUES (?, ?, 0, '[]', ?, ?) ON CONFLICT(user_id) DO UPDATE SET secret_b32 = excluded.secret_b32, enabled = 0, recovery_hashes = '[]', updated_at = excluded.updated_at"
+      ).bind(ctx.user.id, secretB32, now, now).run();
+      const label = encodeURIComponent(`ZEAIPC:${ctx.user.email}`);
+      const otpauthUri = `otpauth://totp/${label}?secret=${secretB32}&issuer=ZEAIPC&digits=6&period=30`;
+      const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(otpauthUri)}`;
+      return json({ secret: secretB32, otpauthUri, qrUrl }, 200, cors);
+    }
+
+    if (url.pathname === "/api/2fa/enable" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const body = await req.json<any>().catch(() => ({}));
+      const code = String(body.code || "").replace(/\s+/g, "");
+      const row = await env.DB.prepare(
+        "SELECT secret_b32 FROM user_totp WHERE user_id = ?"
+      ).bind(ctx.user.id).first<{ secret_b32: string }>();
+      if (!row) return json({ error: "Start 2FA setup first" }, 400, cors);
+      const ok = await verifyTotpCode(row.secret_b32, code);
+      if (!ok) return json({ error: "Invalid 6-digit authenticator code" }, 400, cors);
+
+      const recoveryCodes: string[] = [];
+      const recoveryHashes: string[] = [];
+      for (let i = 0; i < 8; i++) {
+        const b = new Uint8Array(5);
+        crypto.getRandomValues(b);
+        const rc = Array.from(b).map((x) => x.toString(16).padStart(2, "0")).join("").toUpperCase();
+        const fmt = `${rc.slice(0, 5)}-${rc.slice(5)}`;
+        recoveryCodes.push(fmt);
+        recoveryHashes.push(await sha256Hex(fmt));
+      }
+      const now = Math.floor(Date.now() / 1000);
+      await env.DB.prepare(
+        "UPDATE user_totp SET enabled = 1, recovery_hashes = ?, updated_at = ? WHERE user_id = ?"
+      ).bind(JSON.stringify(recoveryHashes), now, ctx.user.id).run();
+      return json({ ok: true, enabled: true, recoveryCodes }, 200, cors);
+    }
+
+    if (url.pathname === "/api/2fa/disable" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const body = await req.json<any>().catch(() => ({}));
+      const code = String(body.code || "").trim().toUpperCase();
+      const row = await env.DB.prepare(
+        "SELECT secret_b32, recovery_hashes FROM user_totp WHERE user_id = ?"
+      ).bind(ctx.user.id).first<{ secret_b32: string; recovery_hashes: string }>();
+      if (!row) return json({ ok: true, enabled: false }, 200, cors);
+      const totpOk = /^\d{6}$/.test(code) ? await verifyTotpCode(row.secret_b32, code) : false;
+      let recoveryOk = false;
+      if (!totpOk && code) {
+        const hash = await sha256Hex(code);
+        try {
+          const list: string[] = JSON.parse(row.recovery_hashes || "[]");
+          recoveryOk = list.includes(hash);
+        } catch {}
+      }
+      if (!totpOk && !recoveryOk) {
+        return json({ error: "Enter a valid 6-digit TOTP code or recovery code" }, 400, cors);
+      }
+      await env.DB.prepare("DELETE FROM user_totp WHERE user_id = ?").bind(ctx.user.id).run();
+      return json({ ok: true, enabled: false }, 200, cors);
+    }
+
+    // === v4 Feature 3: Developer API Keys (zca_live_...) & Webhooks ===
+    if (url.pathname === "/api/dev/keys" && req.method === "GET") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const res = await env.DB.prepare(
+        "SELECT id, console_id, name, key_prefix, scopes, requests_count, last_used_at, status, created_at FROM api_keys WHERE user_id = ? ORDER BY created_at DESC"
+      ).bind(ctx.user.id).all();
+      return json({ keys: res.results || [] }, 200, cors);
+    }
+
+    if (url.pathname === "/api/dev/keys" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const body = await req.json<any>().catch(() => ({}));
+      const name = String(body.name || "").trim().slice(0, 80) || "Untitled Key";
+      const scopes = String(body.scopes || "profile:read").trim().slice(0, 200);
+      const rawBytes = new Uint8Array(24);
+      crypto.getRandomValues(rawBytes);
+      const fullKey = "zca_live_" + Array.from(rawBytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+      const keyPrefix = fullKey.slice(0, 15) + "...";
+      const keyHash = await sha256Hex(fullKey);
+      const id = "key_" + crypto.randomUUID().replace(/-/g, "").slice(0, 16);
+      const now = Math.floor(Date.now() / 1000);
+      await env.DB.prepare(
+        "INSERT INTO api_keys (id, user_id, console_id, name, key_prefix, key_hash, scopes, requests_count, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'active', ?)"
+      ).bind(id, ctx.user.id, ctx.session.active_console_id || "", name, keyPrefix, keyHash, scopes, now).run();
+      return json({ ok: true, id, name, key_prefix: keyPrefix, scopes, api_key: fullKey }, 201, cors);
+    }
+
+    if (url.pathname.startsWith("/api/dev/keys/") && req.method === "DELETE") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const id = decodeURIComponent(url.pathname.split("/").pop() || "");
+      await env.DB.prepare("DELETE FROM api_keys WHERE id = ? AND user_id = ?").bind(id, ctx.user.id).run();
+      return json({ ok: true }, 200, cors);
+    }
+
+    if (url.pathname === "/api/v1/verify-key" && req.method === "GET") {
+      const auth = req.headers.get("authorization") || "";
+      const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : (url.searchParams.get("key") || "").trim();
+      if (!token.startsWith("zca_live_")) return json({ valid: false, error: "missing_or_invalid_key" }, 401, cors);
+      const keyHash = await sha256Hex(token);
+      const row = await env.DB.prepare(
+        "SELECT id, user_id, console_id, name, scopes, status FROM api_keys WHERE key_hash = ?"
+      ).bind(keyHash).first<{ id: string; user_id: string; console_id: string; name: string; scopes: string; status: string }>();
+      if (!row || row.status !== "active") return json({ valid: false, error: "key_not_found_or_revoked" }, 401, cors);
+      const now = Math.floor(Date.now() / 1000);
+      await env.DB.prepare("UPDATE api_keys SET requests_count = requests_count + 1, last_used_at = ? WHERE id = ?")
+        .bind(now, row.id).run();
+      return json({ valid: true, key_id: row.id, user_id: row.user_id, console_id: row.console_id, scopes: row.scopes.split(",").map((s) => s.trim()).filter(Boolean) }, 200, cors);
+    }
+
+    if (url.pathname === "/api/dev/webhooks" && req.method === "GET") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const res = await env.DB.prepare(
+        "SELECT id, url, events, status, created_at FROM webhooks WHERE user_id = ? ORDER BY created_at DESC"
+      ).bind(ctx.user.id).all();
+      return json({ webhooks: res.results || [] }, 200, cors);
+    }
+
+    if (url.pathname === "/api/dev/webhooks" && req.method === "POST") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const body = await req.json<any>().catch(() => ({}));
+      const whUrl = String(body.url || "").trim();
+      const events = String(body.events || "shield.email_received").trim().slice(0, 200);
+      if (!whUrl.startsWith("https://")) return json({ error: "Webhook URL must start with https://" }, 400, cors);
+      const sb = new Uint8Array(16);
+      crypto.getRandomValues(sb);
+      const secret = "whsec_" + Array.from(sb).map((b) => b.toString(16).padStart(2, "0")).join("");
+      const id = "wh_" + crypto.randomUUID().replace(/-/g, "").slice(0, 14);
+      const now = Math.floor(Date.now() / 1000);
+      await env.DB.prepare(
+        "INSERT INTO webhooks (id, user_id, url, secret, events, status, created_at) VALUES (?, ?, ?, ?, ?, 'active', ?)"
+      ).bind(id, ctx.user.id, whUrl, secret, events, now).run();
+      return json({ ok: true, id, url: whUrl, events, secret }, 201, cors);
+    }
+
+    if (url.pathname.startsWith("/api/dev/webhooks/") && req.method === "DELETE") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ error: "unauthorized" }, 401, cors);
+      const id = decodeURIComponent(url.pathname.split("/").pop() || "");
+      await env.DB.prepare("DELETE FROM webhooks WHERE id = ? AND user_id = ?").bind(id, ctx.user.id).run();
+      return json({ ok: true }, 200, cors);
     }
 
     return json({ error: "not_found" }, 404, cors);
@@ -1174,8 +1370,8 @@ function buildShieldHtmlEmail(params: {
 async function handleIncomingEmail(message: ForwardableEmailMessage, env: Env): Promise<void> {
   const toAddr = (message.to || "").trim().toLowerCase();
   const row = await env.DB.prepare(
-    "SELECT a.alias, a.status, u.email AS owner_email FROM email_aliases a JOIN users u ON u.id = a.user_id WHERE LOWER(a.alias) = ?"
-  ).bind(toAddr).first<{ alias: string; status: string; owner_email: string }>();
+    "SELECT a.alias, a.status, a.user_id, u.email AS owner_email FROM email_aliases a JOIN users u ON u.id = a.user_id WHERE LOWER(a.alias) = ?"
+  ).bind(toAddr).first<{ alias: string; status: string; user_id: string; owner_email: string }>();
 
   if (!row || row.status !== "active") {
     message.setReject("Shield Mail alias is inactive or does not exist.");
@@ -1202,6 +1398,22 @@ async function handleIncomingEmail(message: ForwardableEmailMessage, env: Env): 
     bodyHtml,
   });
   const textContent = `Forwarded privately by ZEAIPC Shield Mail\nFrom: ${fromOrig}\nAlias: ${row.alias}\n\n---\n${cleanText}`;
+
+  // Store lightweight preview + extracted OTP for In-App OTP Viewer (auto-prune > 25 per user)
+  try {
+    const otp = extractOtpCode(subject, cleanText);
+    const msgId = "smsg_" + crypto.randomUUID().replace(/-/g, "").slice(0, 16);
+    const nowSec = Math.floor(Date.now() / 1000);
+    await env.DB.prepare(
+      "INSERT INTO shield_messages (id, user_id, alias, from_addr, subject, snippet, otp_code, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    ).bind(msgId, row.user_id, row.alias, fromOrig, subject.slice(0, 200), cleanText.slice(0, 280), otp, nowSec).run();
+    await env.DB.prepare(
+      "DELETE FROM shield_messages WHERE user_id = ? AND id NOT IN (SELECT id FROM shield_messages WHERE user_id = ? ORDER BY created_at DESC LIMIT 25)"
+    ).bind(row.user_id, row.user_id).run();
+    await dispatchWebhooks(env, row.user_id, "shield.email_received", { alias: row.alias, from: fromOrig, subject, otp_detected: !!otp });
+  } catch (e) {
+    console.error("shield_messages save error:", e);
+  }
 
   // 1. Primary: Resend API (free tier 3,000 emails/month, zero Read-only lock issues)
   if (resendKey) {
@@ -1264,4 +1476,98 @@ async function handleIncomingEmail(message: ForwardableEmailMessage, env: Env): 
   await message.forward(row.owner_email);
   await env.DB.prepare("UPDATE email_aliases SET forwarded_count = forwarded_count + 1 WHERE alias = ?")
     .bind(row.alias).run();
+}
+
+
+// === v4 Crypto, TOTP (RFC 6238), OTP Extractor & Webhook Dispatcher ===
+const B32_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+function base32Encode(bytes: Uint8Array): string {
+  let bits = 0;
+  let value = 0;
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    value = (value << 8) | bytes[i];
+    bits += 8;
+    while (bits >= 5) {
+      out += B32_ALPHA[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) out += B32_ALPHA[(value << (5 - bits)) & 31];
+  return out;
+}
+
+function base32Decode(str: string): Uint8Array {
+  const clean = str.toUpperCase().replace(/[^A-Z2-7]/g, "");
+  let bits = 0;
+  let value = 0;
+  const out: number[] = [];
+  for (let i = 0; i < clean.length; i++) {
+    const idx = B32_ALPHA.indexOf(clean[i]);
+    if (idx === -1) continue;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 255);
+      bits -= 8;
+    }
+  }
+  return new Uint8Array(out);
+}
+
+async function computeTotp(secretB32: string, step: number): Promise<string> {
+  const keyBytes = base32Decode(secretB32);
+  const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-1" }, false, ["sign"]);
+  const buf = new ArrayBuffer(8);
+  const view = new DataView(buf);
+  view.setUint32(0, Math.floor(step / 0x100000000), false);
+  view.setUint32(4, step >>> 0, false);
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, buf));
+  const offset = sig[sig.length - 1] & 0x0f;
+  const code = ((sig[offset] & 0x7f) << 24) | ((sig[offset + 1] & 0xff) << 16) | ((sig[offset + 2] & 0xff) << 8) | (sig[offset + 3] & 0xff);
+  return String(code % 1000000).padStart(6, "0");
+}
+
+async function verifyTotpCode(secretB32: string, code: string): Promise<boolean> {
+  if (!/^\d{6}$/.test(code)) return false;
+  const step = Math.floor(Date.now() / 30000);
+  for (let w = -1; w <= 1; w++) {
+    if ((await computeTotp(secretB32, step + w)) === code) return true;
+  }
+  return false;
+}
+
+async function sha256Hex(str: string): Promise<string> {
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
+  return Array.from(new Uint8Array(d)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function extractOtpCode(subject: string, body: string): string {
+  const combined = `${subject}\n${body}`;
+  const labeled = combined.match(/(?:otp|code|pin|verification|passcode|token)[^\d]{0,18}(\b\d{4,8}\b)/i);
+  if (labeled) return labeled[1];
+  const standalone = subject.match(/\b(\d{4,8})\b/);
+  return standalone ? standalone[1] : "";
+}
+
+async function dispatchWebhooks(env: Env, userId: string, event: string, payload: Record<string, any>): Promise<void> {
+  try {
+    const res = await env.DB.prepare(
+      "SELECT url, secret, events FROM webhooks WHERE user_id = ? AND status = 'active'"
+    ).bind(userId).all<{ url: string; secret: string; events: string }>();
+    const hooks = res.results || [];
+    const bodyStr = JSON.stringify({ event, timestamp: Math.floor(Date.now() / 1000), data: payload });
+    for (const h of hooks) {
+      if (h.events && !h.events.includes("*") && !h.events.includes(event)) continue;
+      const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(h.secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+      const sigBuf = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(bodyStr));
+      const sigHex = Array.from(new Uint8Array(sigBuf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+      fetch(h.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-ZEAIPC-Event": event, "X-ZEAIPC-Signature": `sha256=${sigHex}` },
+        body: bodyStr,
+      }).catch(() => {});
+    }
+  } catch {}
 }
