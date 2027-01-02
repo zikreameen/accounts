@@ -9,6 +9,7 @@ import {
   verifyJwt,
   verifyPassword,
 } from "./crypto";
+import { buildSamlMetadata, buildSignedSamlResponse, parseSamlRequest, renderSamlPostForm } from "./saml";
 import {
   AliasRow,
   ConsoleAccountRow,
@@ -39,6 +40,8 @@ export interface Env {
   BREVO_API_KEY?: string;
   BREVO_SENDER_EMAIL?: string;
   BREVO_SENDER_NAME?: string;
+  SAML_CERT_PEM?: string;
+  SAML_PRIVATE_KEY_PEM?: string;
 }
 
 const COOKIE_NAME = "zeaipc_sso";
@@ -1793,6 +1796,88 @@ export default {
       return json({ wallets: res.results || [] }, 200, cors);
     }
 
+
+    // ── v7: SAML 2.0 Identity Provider (Zoho Directory, Okta, Enterprise SPs) ──
+    if (url.pathname === "/saml/metadata" && req.method === "GET") {
+      const xml = buildSamlMetadata(env);
+      return new Response(xml, {
+        status: 200,
+        headers: { "Content-Type": "application/samlmetadata+xml; charset=utf-8", ...cors },
+      });
+    }
+
+    if (url.pathname === "/api/saml/info" && req.method === "GET") {
+      const iss = (env.ISSUER || "https://accounts.zeaipc.in").replace(/\/+$/, "");
+      return json({
+        enabled: true,
+        signed_ready: !!(env.SAML_CERT_PEM && env.SAML_PRIVATE_KEY_PEM),
+        entity_id: iss,
+        sso_url: `${iss}/saml/sso`,
+        slo_url: `${iss}/saml/slo`,
+        metadata_url: `${iss}/saml/metadata`,
+        name_id_format: "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+        attributes: ["email", "name", "console_id", "role", "is_admin"],
+      }, 200, cors);
+    }
+
+    if (url.pathname === "/saml/sso" && (req.method === "GET" || req.method === "POST")) {
+      let samlReqB64 = url.searchParams.get("SAMLRequest") || "";
+      let relayState = url.searchParams.get("RelayState") || "";
+      let explicitAcs = url.searchParams.get("acs_url") || "";
+      let explicitSp = url.searchParams.get("sp_entity_id") || "";
+      if (req.method === "POST") {
+        const fd = await req.formData().catch(() => null);
+        if (fd) {
+          samlReqB64 = String(fd.get("SAMLRequest") || samlReqB64);
+          relayState = String(fd.get("RelayState") || relayState);
+          explicitAcs = String(fd.get("acs_url") || explicitAcs);
+          explicitSp = String(fd.get("sp_entity_id") || explicitSp);
+        }
+      }
+      const parsed = await parseSamlRequest(samlReqB64);
+      const acsUrl = parsed.acsUrl || explicitAcs;
+      if (!acsUrl) {
+        return json({ error: "missing_acs_url", hint: "Provide SAMLRequest with AssertionConsumerServiceURL or ?acs_url=..." }, 400, cors);
+      }
+      try {
+        const parsedAcs = new URL(acsUrl);
+        if (!["https:", "http:"].includes(parsedAcs.protocol)) throw new Error("bad_proto");
+      } catch {
+        return json({ error: "invalid_acs_url" }, 400, cors);
+      }
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) {
+        const nextUrl = encodeURIComponent(url.pathname + url.search);
+        return Response.redirect(`${env.ISSUER}/login?next=${nextUrl}`, 302);
+      }
+      const activeCid = ctx.session.active_console_id || ctx.consoles[0]?.console_id || "";
+      const adminInfo = await getAdminAccess(env, activeCid);
+      const { samlResponseB64 } = await buildSignedSamlResponse(
+        env,
+        {
+          userId: ctx.user.id,
+          email: ctx.user.email,
+          name: ctx.user.name || ctx.user.email,
+          consoleId: activeCid,
+          isAdmin: adminInfo.is_admin,
+          role: adminInfo.is_admin ? "ADMIN" : "USER",
+        },
+        { acsUrl, spIssuer: parsed.issuer || explicitSp, inResponseTo: parsed.requestId }
+      );
+      return html(renderSamlPostForm(acsUrl, samlResponseB64, relayState));
+    }
+
+    if (url.pathname === "/saml/slo" && (req.method === "GET" || req.method === "POST")) {
+      const sid = getCookie(req, COOKIE_NAME);
+      if (sid) {
+        await env.DB.prepare("DELETE FROM sessions WHERE id = ?").bind(sid).run().catch(() => {});
+      }
+      const ret = url.searchParams.get("return_to") || "https://zeaipc.in/";
+      return new Response(null, {
+        status: 302,
+        headers: { Location: ret, "Set-Cookie": clearCookie(env) },
+      });
+    }
 
     return json({ error: "not_found" }, 404, cors);
   },
