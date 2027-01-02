@@ -1445,8 +1445,8 @@ export default {
       if (!ctx) return json({ error: "unauthorized" }, 401, cors);
       const isAdmin = isSuperAdminConsole(ctx.session.active_console_id, env);
       const res = isAdmin
-        ? await env.DB.prepare("SELECT client_id, name, redirect_uris, is_first_party, owner_user_id, created_at FROM oauth_clients ORDER BY created_at DESC").all()
-        : await env.DB.prepare("SELECT client_id, name, redirect_uris, is_first_party, owner_user_id, created_at FROM oauth_clients WHERE owner_user_id = ? OR is_first_party = 1 ORDER BY created_at DESC").bind(ctx.user.id).all();
+        ? await env.DB.prepare("SELECT client_id, app_name AS name, redirect_uris, is_first_party, owner_user_id, created_at FROM oauth_clients ORDER BY created_at DESC").all()
+        : await env.DB.prepare("SELECT client_id, app_name AS name, redirect_uris, is_first_party, owner_user_id, created_at FROM oauth_clients WHERE owner_user_id = ? OR is_first_party = 1 ORDER BY created_at DESC").bind(ctx.user.id).all();
       return json({ clients: res.results || [] }, 200, cors);
     }
 
@@ -1462,7 +1462,7 @@ export default {
       const clientId = `${slug}-${rand}`;
       const now = Math.floor(Date.now() / 1000);
       await env.DB.prepare(
-        "INSERT INTO oauth_clients (client_id, name, redirect_uris, is_first_party, require_console_id, owner_user_id, created_at) VALUES (?, ?, ?, 0, ?, ?, ?)"
+        "INSERT INTO oauth_clients (client_id, app_name, redirect_uris, is_first_party, require_console_id, owner_user_id, created_at) VALUES (?, ?, ?, 0, ?, ?, ?)"
       ).bind(clientId, name, JSON.stringify(urisRaw), body.require_console_id ? 1 : 0, ctx.user.id, now).run();
       await logAudit(env, ctx.user.id, ctx.session.active_console_id || "", "oauth_client.created", name, `client_id=${clientId}`);
       return json({ ok: true, client_id: clientId, name, redirect_uris: urisRaw }, 201, cors);
