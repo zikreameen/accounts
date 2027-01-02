@@ -926,6 +926,168 @@ function b64urlEncodeStr(str: string): string {
   return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+// Zero-dependency MIME parser helpers for ZEAIPC Shield Mail
+function escapeEmailHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function splitHeaderAndBody(raw: string): { headers: Record<string, string>; body: string } {
+  const normalized = raw.replace(/\r\n/g, "\n");
+  const sep = normalized.indexOf("\n\n");
+  if (sep === -1) return { headers: {}, body: normalized };
+  const rawHeaders = normalized.slice(0, sep);
+  const body = normalized.slice(sep + 2);
+  const unfolded = rawHeaders.replace(/\n[ \t]+/g, " ");
+  const headers: Record<string, string> = {};
+  for (const line of unfolded.split("\n")) {
+    const colon = line.indexOf(":");
+    if (colon === -1) continue;
+    const k = line.slice(0, colon).trim().toLowerCase();
+    const v = line.slice(colon + 1).trim();
+    if (!headers[k]) headers[k] = v;
+  }
+  return { headers, body };
+}
+
+function getBoundary(contentType: string): string | null {
+  const m = contentType.match(/boundary\s*=\s*(?:"([^"]+)"|([^\s;]+))/i);
+  return m ? (m[1] || m[2] || "").trim() || null : null;
+}
+
+function decodeQuotedPrintableUtf8(input: string): string {
+  const cleaned = input.replace(/=\r?\n/g, "");
+  const bytes: number[] = [];
+  for (let i = 0; i < cleaned.length; i++) {
+    if (cleaned[i] === "=" && /^[0-9A-Fa-f]{2}$/.test(cleaned.slice(i + 1, i + 3))) {
+      bytes.push(parseInt(cleaned.slice(i + 1, i + 3), 16));
+      i += 2;
+    } else {
+      const code = cleaned.charCodeAt(i);
+      if (code < 128) {
+        bytes.push(code);
+      } else {
+        const enc = new TextEncoder().encode(cleaned[i]);
+        for (const b of enc) bytes.push(b);
+      }
+    }
+  }
+  try {
+    return new TextDecoder("utf-8").decode(new Uint8Array(bytes));
+  } catch {
+    return cleaned;
+  }
+}
+
+function decodeBase64Utf8(input: string): string {
+  const clean = input.replace(/[^A-Za-z0-9+/=]/g, "");
+  try {
+    const bin = atob(clean);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder("utf-8").decode(bytes);
+  } catch {
+    return input;
+  }
+}
+
+function decodeTransferEncoding(body: string, encoding: string): string {
+  const enc = (encoding || "").toLowerCase().trim();
+  if (enc === "base64") return decodeBase64Utf8(body);
+  if (enc === "quoted-printable") return decodeQuotedPrintableUtf8(body);
+  return body;
+}
+
+function parseMimeEmail(raw: string, depth = 0): { text: string; html: string } {
+  if (depth > 5) return { text: "", html: "" };
+  const { headers, body } = splitHeaderAndBody(raw);
+  const ct = (headers["content-type"] || "text/plain").toLowerCase();
+  const cte = headers["content-transfer-encoding"] || "";
+
+  if (ct.includes("multipart/")) {
+    const boundary = getBoundary(headers["content-type"] || "");
+    if (!boundary) return { text: body.trim(), html: "" };
+    const parts = body.split(`--${boundary}`);
+    let text = "";
+    let html = "";
+    for (let i = 1; i < parts.length; i++) {
+      let part = parts[i];
+      if (part.startsWith("--")) break;
+      part = part.replace(/^\r?\n/, "");
+      const parsed = parseMimeEmail(part, depth + 1);
+      if (!text && parsed.text) text = parsed.text;
+      if (!html && parsed.html) html = parsed.html;
+      if (text && html) break;
+    }
+    return { text, html };
+  }
+
+  const decoded = decodeTransferEncoding(body, cte).trim();
+  if (ct.includes("text/html")) return { text: "", html: decoded };
+  if (ct.includes("text/plain")) return { text: decoded, html: "" };
+  return { text: "", html: "" };
+}
+
+function buildShieldHtmlEmail(params: {
+  alias: string;
+  fromOrig: string;
+  subject: string;
+  bodyHtml: string;
+}): string {
+  const logoUrl = "https://accounts.zeaipc.in/images/zeaipc.png";
+  const safeAlias = escapeEmailHtml(params.alias);
+  const safeFrom = escapeEmailHtml(params.fromOrig);
+  return `<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="margin:0;padding:0;background:#f4f7fb;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;color:#111827;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f4f7fb;padding:20px 12px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:600px;background:#ffffff;border-radius:14px;overflow:hidden;border:1px solid #e2e8f0;">
+          <tr>
+            <td style="padding:16px 20px;background:#0b1220;color:#f8fafc;">
+              <table role="presentation" cellspacing="0" cellpadding="0" width="100%">
+                <tr>
+                  <td width="44" valign="middle">
+                    <img src="${logoUrl}" alt="ZEAIPC" width="36" height="36" style="display:block;border-radius:50%;border:2px solid #22c55e;background:#ffffff;">
+                  </td>
+                  <td valign="middle" style="padding-left:10px;">
+                    <div style="font-size:15px;font-weight:700;letter-spacing:0.2px;color:#ffffff;">ZEAIPC Shield Mail</div>
+                    <div style="font-size:12px;color:#94a3b8;">Forwarded privately to protect your real email</div>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:12px 20px;background:#eef6ff;border-bottom:1px solid #dbeafe;font-size:12.5px;line-height:1.55;color:#1e3a8a;">
+              <div><strong>From:</strong> ${safeFrom}</div>
+              <div><strong>Alias:</strong> ${safeAlias}</div>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:20px;font-size:14px;line-height:1.6;color:#111827;word-break:break-word;">
+              ${params.bodyHtml}
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:14px 20px;background:#f8fafc;border-top:1px solid #e2e8f0;font-size:11.5px;line-height:1.5;color:#64748b;text-align:center;">
+              Protected by <a href="https://accounts.zeaipc.in" style="color:#2563eb;text-decoration:none;font-weight:600;">ZEAIPC Shield Mail</a>. Don't reply directly if you want to keep your real email address private.
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+}
+
 // Cloudflare Email Worker handler for ZEAIPC Shield Mail (*@zeaipc.info -> real email via Brevo Free API or native forward)
 async function handleIncomingEmail(message: ForwardableEmailMessage, env: Env): Promise<void> {
   const toAddr = (message.to || "").trim().toLowerCase();
@@ -945,8 +1107,12 @@ async function handleIncomingEmail(message: ForwardableEmailMessage, env: Env): 
     const rawText = await new Response(message.raw).text();
     const subject = message.headers.get("subject") || "(No subject)";
     const fromOrig = message.from || "unknown@sender";
-    const bodySplit = rawText.indexOf("\r\n\r\n");
-    const bodyPreview = bodySplit >= 0 ? rawText.slice(bodySplit + 4, bodySplit + 25000) : rawText.slice(0, 25000);
+    const parsed = parseMimeEmail(rawText);
+    const cleanText = (parsed.text || parsed.html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() || "(Empty email body)").slice(0, 40000);
+    const bodyHtml = parsed.html
+      ? parsed.html.slice(0, 100000)
+      : `<div style="white-space:pre-wrap;">${escapeEmailHtml(cleanText)}</div>`;
+
     await fetch("https://api.brevo.com/v3/smtp/email", {
       method: "POST",
       headers: {
@@ -961,7 +1127,13 @@ async function handleIncomingEmail(message: ForwardableEmailMessage, env: Env): 
         },
         to: [{ email: row.owner_email }],
         subject: `[Shield: ${row.alias}] ${subject}`,
-        textContent: `Forwarded privately by ZEAIPC Shield Mail\nOriginal sender: ${fromOrig}\nAlias: ${row.alias}\n\n---\n${bodyPreview}`,
+        htmlContent: buildShieldHtmlEmail({
+          alias: row.alias,
+          fromOrig,
+          subject,
+          bodyHtml,
+        }),
+        textContent: `Forwarded privately by ZEAIPC Shield Mail\nFrom: ${fromOrig}\nAlias: ${row.alias}\n\n---\n${cleanText}`,
       }),
     });
     return;
@@ -970,4 +1142,3 @@ async function handleIncomingEmail(message: ForwardableEmailMessage, env: Env): 
   // Fallback: Cloudflare native forwarding (works when destination email is verified in Cloudflare Email Routing)
   await message.forward(row.owner_email);
 }
-
