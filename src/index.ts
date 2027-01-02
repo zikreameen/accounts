@@ -757,6 +757,7 @@ export default {
     if (url.pathname === "/api/session" && req.method === "GET") {
       const ctx = await getSessionCtx(req, env);
       if (!ctx) return json({ authenticated: false, user: null, consoles: [], active_console_id: null }, 200, cors);
+      const adminInfo = await getAdminAccess(env, ctx.session.active_console_id);
       return json(
         {
           authenticated: true,
@@ -766,6 +767,10 @@ export default {
             name: ctx.user.name,
             picture: ctx.user.picture,
             console_id: ctx.session.active_console_id,
+            is_admin: adminInfo.is_admin,
+            role: adminInfo.is_admin ? "ADMIN" : "USER",
+            admin_access_level: adminInfo.access_level,
+            admin_permissions: adminInfo.permissions,
           },
           consoles: ctx.consoles,
           active_console_id: ctx.session.active_console_id,
