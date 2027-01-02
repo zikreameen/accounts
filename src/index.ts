@@ -123,7 +123,11 @@ async function getSessionCtx(req: Request, env: Env) {
     .bind(user.id)
     .all<ConsoleAccountRow>();
 
-  return { session: sess, user, consoles: consolesRes.results || [] };
+  const consoles = consolesRes.results || [];
+  // active_console_id null ho par user ke paas active Console ID hai — pehle wale par set kar do.
+  await ensureActiveConsole(env, sess, consoles);
+
+  return { session: sess, user, consoles };
 }
 
 async function createSession(env: Env, req: Request, userId: string, activeConsoleId: string | null) {
@@ -137,6 +141,50 @@ async function createSession(env: Env, req: Request, userId: string, activeConso
     .bind(sid, userId, activeConsoleId, (req.headers.get("User-Agent") || "").slice(0, 200), now + maxAge, now)
     .run();
   return { sid, maxAge };
+}
+
+/** Naya user bante hi ek unique ZEA-XXXX-XXXX Console ID bana kar console_accounts me daal do. */
+async function createConsoleIdForUser(env: Env, userId: string, label: string = "Personal"): Promise<string> {
+  let cid = generateConsoleId();
+  for (let i = 0; i < 8; i++) {
+    const exists = await env.DB.prepare("SELECT console_id FROM console_accounts WHERE console_id = ?").bind(cid).first();
+    if (!exists) break;
+    cid = generateConsoleId();
+  }
+  await env.DB.prepare(
+    "INSERT INTO console_accounts (console_id, user_id, label, status, created_at) VALUES (?, ?, ?, 'active', ?)"
+  )
+    .bind(cid, userId, label, Math.floor(Date.now() / 1000))
+    .run();
+  return cid;
+}
+
+/** Session ka active Console ID null ho par user ke paas active console ho — pehle wale par auto-fallback. */
+async function ensureActiveConsole(env: Env, sess: { id: string; active_console_id: string | null }, consoles: { console_id: string }[]): Promise<string | null> {
+  if (sess.active_console_id) return sess.active_console_id;
+  const first = consoles[0]?.console_id || null;
+  if (first) {
+    sess.active_console_id = first;
+    await env.DB.prepare("UPDATE sessions SET active_console_id = ? WHERE id = ?").bind(first, sess.id).run().catch(() => {});
+  }
+  return first;
+}
+
+/** D1 table/column missing ho to saaf message (silent fail nahi). */
+function dbMissing(cors: Record<string, string>, what: string, err: unknown) {
+  return json(
+    { error: `Storage missing: ${what}. D1 migration chalayein (npx wrangler d1 execute zeaipc-accounts-db --remote --file=./migrations/0004_shield_and_passkeys.sql).`, detail: String(err).slice(0, 200) },
+    500,
+    cors
+  );
+}
+
+/** WebAuthn rpId: env.RP_ID (e.g. zeaipc.in) agar hostname ka valid suffix ho, warna actual hostname. */
+function webauthnRpId(env: Env, url: URL): string {
+  const configured = String(env.RP_ID || "").trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/+$/, "");
+  const host = url.hostname.toLowerCase();
+  if (configured && (host === configured || host.endsWith("." + configured))) return configured;
+  return host;
 }
 
 async function issueAuthCode(env: Env, params: {
@@ -214,12 +262,13 @@ export default {
       const sRes = await env.DB.prepare(
         "SELECT id, user_agent, expires_at, created_at, active_console_id FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC"
       ).bind(ctx.user.id, Math.floor(Date.now() / 1000)).all<{ id: string; user_agent: string; expires_at: number; created_at: number; active_console_id: string | null }>();
+      // Optional tables — missing ho to hub phir bhi khule (empty list ke saath).
       const aRes = await env.DB.prepare(
         "SELECT alias, label, status, forwarded_count FROM email_aliases WHERE user_id = ? ORDER BY created_at DESC"
-      ).bind(ctx.user.id).all<AliasRow>();
+      ).bind(ctx.user.id).all<AliasRow>().catch(() => ({ results: [] as AliasRow[] }));
       const pRes = await env.DB.prepare(
         "SELECT credential_id, label, created_at FROM passkeys WHERE user_id = ? ORDER BY created_at DESC"
-      ).bind(ctx.user.id).all<PasskeyRow>();
+      ).bind(ctx.user.id).all<PasskeyRow>().catch(() => ({ results: [] as PasskeyRow[] }));
       return html(renderAccountHub(ctx.user, ctx.consoles, ctx.session.active_console_id, sRes.results || [], ctx.session.id, aRes.results || [], pRes.results || [], env.SHIELD_DOMAIN || "zeaipc.info"));
     }
 
@@ -253,9 +302,11 @@ export default {
         .bind(userId, email, name, pwHash, now, now)
         .run();
 
-      const { sid, maxAge } = await createSession(env, req, userId, null);
+      // Naye account ke liye turant ek Console ID bana do (session bhi usi par).
+      const consoleId = await createConsoleIdForUser(env, userId, "Personal");
+      const { sid, maxAge } = await createSession(env, req, userId, consoleId);
       return json(
-        { ok: true, user: { id: userId, email, name } },
+        { ok: true, user: { id: userId, email, name }, console_id: consoleId },
         201,
         { "Set-Cookie": sessionCookie(env, sid, maxAge) }
       );
@@ -352,6 +403,7 @@ export default {
         .first<{ id: string }>();
 
       let userId: string;
+      let createdConsoleId: string | null = null;
       if (!user) {
         userId = "usr_" + randomToken(12);
         await env.DB.prepare(
@@ -359,6 +411,8 @@ export default {
         )
           .bind(userId, email, profile.name || email, profile.sub, profile.picture || "", profile.email_verified ? 1 : 0, now, now)
           .run();
+        // Naye Google account ke liye bhi turant ek Console ID bana do.
+        createdConsoleId = await createConsoleIdForUser(env, userId, "Personal");
       } else {
         userId = user.id;
         await env.DB.prepare(
@@ -374,7 +428,7 @@ export default {
         .bind(userId)
         .first<{ console_id: string }>();
 
-      const { sid, maxAge } = await createSession(env, req, userId, firstConsole?.console_id ?? null);
+      const { sid, maxAge } = await createSession(env, req, userId, firstConsole?.console_id ?? createdConsoleId ?? null);
       const returnTo = typeof st.return_to === "string" ? st.return_to : "/";
       const target = returnTo.startsWith("/") ? `${env.ISSUER}${returnTo}` : returnTo;
 
@@ -544,9 +598,13 @@ export default {
         if (!exists) break;
         alias = generateShieldAlias(domain);
       }
-      await env.DB.prepare(
-        "INSERT INTO email_aliases (alias, user_id, label, status, forwarded_count, created_at) VALUES (?, ?, ?, 'active', 0, ?)"
-      ).bind(alias, ctx.user.id, label, Math.floor(Date.now() / 1000)).run();
+      try {
+        await env.DB.prepare(
+          "INSERT INTO email_aliases (alias, user_id, label, status, forwarded_count, created_at) VALUES (?, ?, ?, 'active', 0, ?)"
+        ).bind(alias, ctx.user.id, label, Math.floor(Date.now() / 1000)).run();
+      } catch (err) {
+        return dbMissing(cors, "email_aliases (migration 0004)", err);
+      }
       return json({ ok: true, alias, label }, 201);
     }
 
@@ -575,7 +633,7 @@ export default {
       if (!ctx) return json({ error: "Unauthorized" }, 401);
       const challenge = randomToken(32);
       const challJwt = await signJwt({ typ: "pkreg", uid: ctx.user.id, c: challenge, exp: Math.floor(Date.now() / 1000) + 300 }, env.JWT_SECRET);
-      const rpId = url.hostname.endsWith(".zeaipc.in") ? "zeaipc.in" : url.hostname;
+      const rpId = webauthnRpId(env, url);
       return json(
         {
           challenge,
@@ -605,7 +663,7 @@ export default {
       const challenge = randomToken(32);
       const challJwt = await signJwt({ typ: "pkauth", c: challenge, exp: Math.floor(Date.now() / 1000) + 300 }, env.JWT_SECRET);
       return json(
-        { challenge, rpId: url.hostname.endsWith(".zeaipc.in") ? "zeaipc.in" : url.hostname },
+        { challenge, rpId: webauthnRpId(env, url) },
         200,
         { "Set-Cookie": `zeaipc_pk=${encodeURIComponent(challJwt)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=300` }
       );
@@ -693,6 +751,28 @@ export default {
           exp: ctx.session.expires_at,
         },
       }, 200, cors);
+    }
+
+    // 11b. Session info API (active Console ID auto-fallback ke saath)
+    if (url.pathname === "/api/session" && req.method === "GET") {
+      const ctx = await getSessionCtx(req, env);
+      if (!ctx) return json({ authenticated: false, user: null, consoles: [], active_console_id: null }, 200, cors);
+      return json(
+        {
+          authenticated: true,
+          user: {
+            sub: ctx.user.id,
+            email: ctx.user.email,
+            name: ctx.user.name,
+            picture: ctx.user.picture,
+            console_id: ctx.session.active_console_id,
+          },
+          consoles: ctx.consoles,
+          active_console_id: ctx.session.active_console_id,
+        },
+        200,
+        cors
+      );
     }
 
     // 12. OAuth2 Authorization Endpoint ("Continue with ZEAIPC")
@@ -880,6 +960,11 @@ export default {
         const fc = await env.DB.prepare("SELECT console_id FROM console_accounts WHERE user_id = ? AND status = 'active' ORDER BY created_at ASC LIMIT 1")
           .bind(user.id).first<{ console_id: string }>();
         effectiveCid = fc?.console_id || null;
+        // Session row me bhi active_console_id set kar do taaki agli baar wahi use ho.
+        if (effectiveCid) {
+          await env.DB.prepare("UPDATE sessions SET active_console_id = ? WHERE user_id = ? AND active_console_id IS NULL")
+            .bind(effectiveCid, user.id).run().catch(() => {});
+        }
       }
       const adminInfo = await getAdminAccess(env, effectiveCid);
       const claims = {
@@ -1058,84 +1143,100 @@ export default {
     if (url.pathname === "/api/2fa/status" && req.method === "GET") {
       const ctx = await getSessionCtx(req, env);
       if (!ctx) return json({ error: "unauthorized" }, 401, cors);
-      const row = await env.DB.prepare(
-        "SELECT enabled, recovery_hashes FROM user_totp WHERE user_id = ?"
-      ).bind(ctx.user.id).first<{ enabled: number; recovery_hashes: string }>();
-      let remaining = 0;
-      try { remaining = JSON.parse(row?.recovery_hashes || "[]").length; } catch {}
-      return json({ enabled: !!(row && row.enabled === 1), remainingRecoveryCodes: remaining }, 200, cors);
+      try {
+        const row = await env.DB.prepare(
+          "SELECT enabled, recovery_hashes FROM user_totp WHERE user_id = ?"
+        ).bind(ctx.user.id).first<{ enabled: number; recovery_hashes: string }>();
+        let remaining = 0;
+        try { remaining = JSON.parse(row?.recovery_hashes || "[]").length; } catch {}
+        return json({ enabled: !!(row && row.enabled === 1), remainingRecoveryCodes: remaining }, 200, cors);
+    
+      } catch (err) {
+        return dbMissing(cors, "user_totp (migration 0004)", err);
+      }
     }
-
     if (url.pathname === "/api/2fa/setup" && req.method === "POST") {
       const ctx = await getSessionCtx(req, env);
       if (!ctx) return json({ error: "unauthorized" }, 401, cors);
-      const secretBytes = new Uint8Array(20);
-      crypto.getRandomValues(secretBytes);
-      const secretB32 = base32Encode(secretBytes);
-      const now = Math.floor(Date.now() / 1000);
-      await env.DB.prepare(
-        "INSERT INTO user_totp (user_id, secret_b32, enabled, recovery_hashes, created_at, updated_at) VALUES (?, ?, 0, '[]', ?, ?) ON CONFLICT(user_id) DO UPDATE SET secret_b32 = excluded.secret_b32, enabled = 0, recovery_hashes = '[]', updated_at = excluded.updated_at"
-      ).bind(ctx.user.id, secretB32, now, now).run();
-      const label = encodeURIComponent(`ZEAIPC:${ctx.user.email}`);
-      const otpauthUri = `otpauth://totp/${label}?secret=${secretB32}&issuer=ZEAIPC&digits=6&period=30`;
-      const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(otpauthUri)}`;
-      return json({ secret: secretB32, otpauthUri, qrUrl }, 200, cors);
+      try {
+        const secretBytes = new Uint8Array(20);
+        crypto.getRandomValues(secretBytes);
+        const secretB32 = base32Encode(secretBytes);
+        const now = Math.floor(Date.now() / 1000);
+        await env.DB.prepare(
+          "INSERT INTO user_totp (user_id, secret_b32, enabled, recovery_hashes, created_at, updated_at) VALUES (?, ?, 0, '[]', ?, ?) ON CONFLICT(user_id) DO UPDATE SET secret_b32 = excluded.secret_b32, enabled = 0, recovery_hashes = '[]', updated_at = excluded.updated_at"
+        ).bind(ctx.user.id, secretB32, now, now).run();
+        const label = encodeURIComponent(`ZEAIPC:${ctx.user.email}`);
+        const otpauthUri = `otpauth://totp/${label}?secret=${secretB32}&issuer=ZEAIPC&digits=6&period=30`;
+        const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(otpauthUri)}`;
+        return json({ secret: secretB32, otpauthUri, qrUrl }, 200, cors);
+    
+      } catch (err) {
+        return dbMissing(cors, "user_totp (migration 0004)", err);
+      }
     }
-
     if (url.pathname === "/api/2fa/enable" && req.method === "POST") {
       const ctx = await getSessionCtx(req, env);
       if (!ctx) return json({ error: "unauthorized" }, 401, cors);
-      const body = await req.json<any>().catch(() => ({}));
-      const code = String(body.code || "").replace(/\s+/g, "");
-      const row = await env.DB.prepare(
-        "SELECT secret_b32 FROM user_totp WHERE user_id = ?"
-      ).bind(ctx.user.id).first<{ secret_b32: string }>();
-      if (!row) return json({ error: "Start 2FA setup first" }, 400, cors);
-      const ok = await verifyTotpCode(row.secret_b32, code);
-      if (!ok) return json({ error: "Invalid 6-digit authenticator code" }, 400, cors);
+      try {
+        const body = await req.json<any>().catch(() => ({}));
+        const code = String(body.code || "").replace(/\s+/g, "");
+        const row = await env.DB.prepare(
+          "SELECT secret_b32 FROM user_totp WHERE user_id = ?"
+        ).bind(ctx.user.id).first<{ secret_b32: string }>();
+        if (!row) return json({ error: "Start 2FA setup first" }, 400, cors);
+        const ok = await verifyTotpCode(row.secret_b32, code);
+        if (!ok) return json({ error: "Invalid 6-digit authenticator code" }, 400, cors);
 
-      const recoveryCodes: string[] = [];
-      const recoveryHashes: string[] = [];
-      for (let i = 0; i < 8; i++) {
-        const b = new Uint8Array(5);
-        crypto.getRandomValues(b);
-        const rc = Array.from(b).map((x) => x.toString(16).padStart(2, "0")).join("").toUpperCase();
-        const fmt = `${rc.slice(0, 5)}-${rc.slice(5)}`;
-        recoveryCodes.push(fmt);
-        recoveryHashes.push(await sha256Hex(fmt));
+        const recoveryCodes: string[] = [];
+        const recoveryHashes: string[] = [];
+        for (let i = 0; i < 8; i++) {
+          const b = new Uint8Array(5);
+          crypto.getRandomValues(b);
+          const rc = Array.from(b).map((x) => x.toString(16).padStart(2, "0")).join("").toUpperCase();
+          const fmt = `${rc.slice(0, 5)}-${rc.slice(5)}`;
+          recoveryCodes.push(fmt);
+          recoveryHashes.push(await sha256Hex(fmt));
+        }
+        const now = Math.floor(Date.now() / 1000);
+        await env.DB.prepare(
+          "UPDATE user_totp SET enabled = 1, recovery_hashes = ?, updated_at = ? WHERE user_id = ?"
+        ).bind(JSON.stringify(recoveryHashes), now, ctx.user.id).run();
+        return json({ ok: true, enabled: true, recoveryCodes }, 200, cors);
+    
+      } catch (err) {
+        return dbMissing(cors, "user_totp (migration 0004)", err);
       }
-      const now = Math.floor(Date.now() / 1000);
-      await env.DB.prepare(
-        "UPDATE user_totp SET enabled = 1, recovery_hashes = ?, updated_at = ? WHERE user_id = ?"
-      ).bind(JSON.stringify(recoveryHashes), now, ctx.user.id).run();
-      return json({ ok: true, enabled: true, recoveryCodes }, 200, cors);
     }
-
     if (url.pathname === "/api/2fa/disable" && req.method === "POST") {
       const ctx = await getSessionCtx(req, env);
       if (!ctx) return json({ error: "unauthorized" }, 401, cors);
-      const body = await req.json<any>().catch(() => ({}));
-      const code = String(body.code || "").trim().toUpperCase();
-      const row = await env.DB.prepare(
-        "SELECT secret_b32, recovery_hashes FROM user_totp WHERE user_id = ?"
-      ).bind(ctx.user.id).first<{ secret_b32: string; recovery_hashes: string }>();
-      if (!row) return json({ ok: true, enabled: false }, 200, cors);
-      const totpOk = /^\d{6}$/.test(code) ? await verifyTotpCode(row.secret_b32, code) : false;
-      let recoveryOk = false;
-      if (!totpOk && code) {
-        const hash = await sha256Hex(code);
-        try {
-          const list: string[] = JSON.parse(row.recovery_hashes || "[]");
-          recoveryOk = list.includes(hash);
-        } catch {}
+      try {
+        const body = await req.json<any>().catch(() => ({}));
+        const code = String(body.code || "").trim().toUpperCase();
+        const row = await env.DB.prepare(
+          "SELECT secret_b32, recovery_hashes FROM user_totp WHERE user_id = ?"
+        ).bind(ctx.user.id).first<{ secret_b32: string; recovery_hashes: string }>();
+        if (!row) return json({ ok: true, enabled: false }, 200, cors);
+        const totpOk = /^\d{6}$/.test(code) ? await verifyTotpCode(row.secret_b32, code) : false;
+        let recoveryOk = false;
+        if (!totpOk && code) {
+          const hash = await sha256Hex(code);
+          try {
+            const list: string[] = JSON.parse(row.recovery_hashes || "[]");
+            recoveryOk = list.includes(hash);
+          } catch {}
+        }
+        if (!totpOk && !recoveryOk) {
+          return json({ error: "Enter a valid 6-digit TOTP code or recovery code" }, 400, cors);
+        }
+        await env.DB.prepare("DELETE FROM user_totp WHERE user_id = ?").bind(ctx.user.id).run();
+        return json({ ok: true, enabled: false }, 200, cors);
+    
+      } catch (err) {
+        return dbMissing(cors, "user_totp (migration 0004)", err);
       }
-      if (!totpOk && !recoveryOk) {
-        return json({ error: "Enter a valid 6-digit TOTP code or recovery code" }, 400, cors);
-      }
-      await env.DB.prepare("DELETE FROM user_totp WHERE user_id = ?").bind(ctx.user.id).run();
-      return json({ ok: true, enabled: false }, 200, cors);
     }
-
     // === v4 Feature 3: Developer API Keys (zca_live_...) & Webhooks ===
     if (url.pathname === "/api/dev/keys" && req.method === "GET") {
       const ctx = await getSessionCtx(req, env);

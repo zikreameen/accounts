@@ -212,7 +212,7 @@ export function renderSignInPage(returnTo: string): string {
   document.getElementById("authForm").addEventListener("submit", async function(e){
     e.preventDefault(); err.classList.remove("show"); btn.disabled=true;
     try{
-      var res=await fetch(mode==="up"?"/api/auth/signup":"/api/auth/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:document.getElementById("name").value.trim(),email:document.getElementById("email").value.trim(),password:document.getElementById("password").value})});
+      var res=await fetch(mode==="up"?"/api/auth/signup":"/api/auth/login",{method:"POST",credentials:"include",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:document.getElementById("name").value.trim(),email:document.getElementById("email").value.trim(),password:document.getElementById("password").value})});
       var data=await res.json(); if(!res.ok) throw new Error(data.error||"Authentication failed");
       location.assign(returnTo||"/");
     }catch(ex){showErr(ex.message);}finally{btn.disabled=false;}
@@ -226,11 +226,11 @@ export function renderSignInPage(returnTo: string): string {
       if(!window.PublicKeyCredential){showErr("Passkeys are not supported on this browser.");return;}
       pkBtn.disabled=true;
       try{
-        var oRes=await fetch("/api/passkey/auth/options",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
+        var oRes=await fetch("/api/passkey/auth/options",{method:"POST",credentials:"include",headers:{"Content-Type":"application/json"},body:"{}"});
         var opts=await oRes.json(); if(!oRes.ok) throw new Error(opts.error||"Passkey init failed");
         var cred=await navigator.credentials.get({publicKey:{challenge:b64uToBuf(opts.challenge),rpId:opts.rpId,userVerification:"preferred",timeout:60000}});
         if(!cred) throw new Error("Passkey cancelled.");
-        var vRes=await fetch("/api/passkey/auth/verify",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:bufToB64u(cred.rawId),authenticatorData:bufToB64u(cred.response.authenticatorData),clientDataJSON:bufToB64u(cred.response.clientDataJSON),signature:bufToB64u(cred.response.signature)})});
+        var vRes=await fetch("/api/passkey/auth/verify",{method:"POST",credentials:"include",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:bufToB64u(cred.rawId),authenticatorData:bufToB64u(cred.response.authenticatorData),clientDataJSON:bufToB64u(cred.response.clientDataJSON),signature:bufToB64u(cred.response.signature)})});
         var vData=await vRes.json(); if(!vRes.ok) throw new Error(vData.error||"Passkey verification failed");
         location.assign(returnTo||"/");
       }catch(ex){showErr(ex.message||"Passkey login failed.");}finally{pkBtn.disabled=false;}
@@ -633,7 +633,7 @@ export function renderAccountHub(
 <script>
 (function(){
   async function post(url, body){
-    var r = await fetch(url, { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body||{}) });
+    var r = await fetch(url, { method:"POST", credentials:"include", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body||{}) });
     var d = await r.json().catch(function(){ return {}; });
     if (!r.ok) throw new Error(d.error || "Request failed");
     return d;
@@ -870,6 +870,7 @@ export function renderAccountHub(
       await post("/api/auth/password", { current_password: curEl ? curEl.value : "", new_password: document.getElementById("newPw").value });
       zToast("Password saved!", "ok");
       e.target.reset();
+      setTimeout(function(){ location.reload(); }, 500);
     } catch(ex){ zToast(ex.message, "err"); }
   });
 
@@ -900,7 +901,7 @@ export function renderAccountHub(
     var box = document.getElementById("shieldInboxList");
     if (!box) return;
     try {
-      var r = await fetch("/api/shield/messages");
+      var r = await fetch("/api/shield/messages", { credentials:"include" });
       if (!r.ok) { box.textContent = "Run D1 migration 0005 to enable OTP viewer."; return; }
       var d = await r.json();
       var list = d.messages || [];
@@ -943,7 +944,7 @@ export function renderAccountHub(
       });
       box.querySelectorAll("[data-del-smsg]").forEach(function(b){
         b.addEventListener("click", async function(){
-          await fetch("/api/shield/messages/" + encodeURIComponent(b.getAttribute("data-del-smsg")), { method:"DELETE" });
+          await fetch("/api/shield/messages/" + encodeURIComponent(b.getAttribute("data-del-smsg")), { method:"DELETE", credentials:"include" });
           loadShieldInbox();
         });
       });
@@ -973,8 +974,8 @@ export function renderAccountHub(
     var disBtn = document.getElementById("btn2faDisable");
     if (!badge) return;
     try {
-      var r = await fetch("/api/2fa/status");
-      if (!r.ok) { badge.textContent = "Migration 0005 needed"; return; }
+      var r = await fetch("/api/2fa/status", { credentials:"include" });
+      if (!r.ok) { var e2 = await r.json().catch(function(){ return {}; }); badge.textContent = e2.error || "2FA storage missing (migration 0004)"; return; }
       var d = await r.json();
       if (d.enabled) {
         badge.textContent = "Enabled (" + (d.remainingRecoveryCodes || 0) + " backup codes)";
@@ -1008,7 +1009,7 @@ export function renderAccountHub(
     try {
       var d = await post("/api/2fa/enable", { code: document.getElementById("totpVerifyCode").value });
       closeAllModals();
-      document.getElementById("totpRecBox").textContent = (d.recoveryCodes || []).join("\n");
+      document.getElementById("totpRecBox").textContent = (d.recoveryCodes || []).join("\\n");
       openModal("m2faRec");
       load2faStatus();
       zToast("2FA enabled!", "ok");
@@ -1040,7 +1041,7 @@ export function renderAccountHub(
     var box = document.getElementById("devKeysList");
     if (!box) return;
     try {
-      var r = await fetch("/api/dev/keys");
+      var r = await fetch("/api/dev/keys", { credentials:"include" });
       if (!r.ok) { box.textContent = "Run D1 migration 0005 to enable API keys."; return; }
       var d = await r.json();
       var list = d.keys || [];
@@ -1055,7 +1056,7 @@ export function renderAccountHub(
         b.addEventListener("click", function(){
           var id = b.getAttribute("data-del-key");
           askConfirm("Revoke API Key?", "Apps using this key will immediately stop working.", "Revoke", async function(){
-            await fetch("/api/dev/keys/" + encodeURIComponent(id), { method:"DELETE" });
+            await fetch("/api/dev/keys/" + encodeURIComponent(id), { method:"DELETE", credentials:"include" });
             loadDevKeys();
             zToast("API key revoked.", "ok");
           });
@@ -1067,7 +1068,7 @@ export function renderAccountHub(
     var box = document.getElementById("devWhList");
     if (!box) return;
     try {
-      var r = await fetch("/api/dev/webhooks");
+      var r = await fetch("/api/dev/webhooks", { credentials:"include" });
       if (!r.ok) return;
       var d = await r.json();
       var list = d.webhooks || [];
@@ -1080,7 +1081,7 @@ export function renderAccountHub(
       }).join("");
       box.querySelectorAll("[data-del-wh]").forEach(function(b){
         b.addEventListener("click", async function(){
-          await fetch("/api/dev/webhooks/" + encodeURIComponent(b.getAttribute("data-del-wh")), { method:"DELETE" });
+          await fetch("/api/dev/webhooks/" + encodeURIComponent(b.getAttribute("data-del-wh")), { method:"DELETE", credentials:"include" });
           loadWebhooks();
         });
       });
@@ -1248,7 +1249,7 @@ export function renderOAuthAppsPage(clients: Array<{ client_id: string; app_name
   document.getElementById("newApp").addEventListener("submit", async function(e){
     e.preventDefault();
     var uris=document.getElementById("redirects").value.split(",").map(function(s){return s.trim();}).filter(Boolean);
-    var res=await fetch("/api/oauth/clients",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({app_name:document.getElementById("appName").value.trim(),redirect_uris:uris})});
+    var res=await fetch("/api/oauth/clients",{method:"POST",credentials:"include",headers:{"Content-Type":"application/json"},body:JSON.stringify({app_name:document.getElementById("appName").value.trim(),redirect_uris:uris})});
     var data=await res.json();
     if(!res.ok){zToast(data.error||"Failed","err");return;}
     var box=document.getElementById("createdBox");
@@ -1269,7 +1270,7 @@ export function renderOAuthAppsPage(clients: Array<{ client_id: string; app_name
   document.getElementById("revCancel").onclick=closeM;
   document.getElementById("revCancelX").onclick=closeM;
   document.getElementById("revOk").addEventListener("click", async function(){
-    var r=await fetch("/api/oauth/clients/delete",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({client_id:targetId})});
+    var r=await fetch("/api/oauth/clients/delete",{method:"POST",credentials:"include",headers:{"Content-Type":"application/json"},body:JSON.stringify({client_id:targetId})});
     if(r.ok) location.reload(); else zToast("Could not revoke client","err");
   });
 })();
