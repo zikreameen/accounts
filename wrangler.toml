@@ -19,9 +19,9 @@ database_name = "zeaipc-accounts-db"
 database_id = "7b73907a-b1fb-4250-a29b-318b68e67407"
 
 [vars]
-BREVO_API_KEY = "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"
-BREVO_SENDER_EMAIL = "relay@zeaipc.info"
-BREVO_SENDER_NAME = "ZEAIPC Shield Mail"
+RESEND_API_KEY = "re_QCeMPsyo_H2n6oPBcPZdgWTD3t1h1N2eq"
+RESEND_SENDER_EMAIL = "relay@zeaipc.info"
+RESEND_SENDER_NAME = "ZEAIPC Shield Mail"
 COOKIE_DOMAIN = ".zeaipc.in"
 GOOGLE_CLIENT_ID = "969730786541-nkvrldomkmunttci5i0n0ttfvpt9ipce.apps.googleusercontent.com"
 GOOGLE_CLIENT_SECRET = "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"
